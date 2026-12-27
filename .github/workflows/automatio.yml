@@ -1,0 +1,91 @@
+name: Blueprint Automation
+
+on:
+  workflow_dispatch:
+    inputs:
+      format:
+        description: "Video format"
+        required: true
+        default: "short"
+        type: choice
+        options:
+          - short
+          - long
+      dry_run:
+        description: "Dry run (render only, no upload)"
+        required: true
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+      topic:
+        description: "Optional custom topic (leave empty for auto)"
+        required: false
+        default: ""
+  schedule:
+    # Daily Short: 02:30 UTC = 8:00 AM IST
+    - cron: "30 2 * * *"
+    # Weekly Long: Monday 04:00 UTC = 9:30 AM IST
+    - cron: "0 4 * * 1"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg and Devanagari fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-deva fonts-noto-core
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Determine format and dry run
+        id: cfg
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "format=${{ inputs.format }}" >> $GITHUB_OUTPUT
+            echo "dry_run=${{ inputs.dry_run }}" >> $GITHUB_OUTPUT
+            echo "topic=${{ inputs.topic }}" >> $GITHUB_OUTPUT
+          elif [ "${{ github.event.schedule }}" = "0 4 * * 1" ]; then
+            echo "format=long" >> $GITHUB_OUTPUT
+            echo "dry_run=false" >> $GITHUB_OUTPUT
+            echo "topic=" >> $GITHUB_OUTPUT
+          else
+            echo "format=short" >> $GITHUB_OUTPUT
+            echo "dry_run=false" >> $GITHUB_OUTPUT
+            echo "topic=" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Run pipeline
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          FORMAT: ${{ steps.cfg.outputs.format }}
+          DRY_RUN: ${{ steps.cfg.outputs.dry_run }}
+          TOPIC: ${{ steps.cfg.outputs.topic }}
+        run: python pipeline.py
+
+      - name: Upload rendered video artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rendered-${{ steps.cfg.outputs.format }}
+          path: |
+            work/short_output.mp4
+            work/long_output.mp4
+            work/meta.json
+            work/thumbnail.jpg
+          retention-days: 3
+          if-no-files-found: ignore
