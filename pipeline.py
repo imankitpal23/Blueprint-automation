@@ -6,6 +6,7 @@ import random
 import re
 import subprocess
 import textwrap
+import time
 
 import edge_tts
 import requests
@@ -22,7 +23,7 @@ CLIENT_ID = os.environ["YOUTUBE_CLIENT_ID"]
 CLIENT_SECRET = os.environ["YOUTUBE_CLIENT_SECRET"]
 REFRESH_TOKEN = os.environ["YOUTUBE_REFRESH_TOKEN"]
 
-FORMAT = os.environ.get("FORMAT", "short").lower()
+FORMAT = os.environ.get("FORMAT", "short").lower()  # short or long
 DRY_RUN = os.environ.get("DRY_RUN", "true").lower() == "true"
 TOPIC = os.environ.get("TOPIC", "").strip()
 
@@ -30,13 +31,17 @@ WIDTH, HEIGHT = (1080, 1920) if FORMAT == "short" else (1920, 1080)
 TARGET_FPS = 30
 
 
-def run(cmd):
+def run_ffmpeg(cmd):
     print("CMD:", " ".join(cmd))
-    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        print("FFMPEG ERROR:\n", res.stderr[-2000:])
+        raise RuntimeError("FFmpeg command failed")
+    return res
 
 
 def pick_topic():
-    if TOPIC:
+    if TOPIC and TOPIC.lower() not in ("none", "null"):
         return TOPIC
     topics = CONFIG["default_topics"]
     return random.choice(topics)
@@ -64,7 +69,7 @@ You are a YouTube scriptwriter for a channel called "{CONFIG['channel_name']}".
 Niche: {CONFIG['niche']}.
 Language rule: {CONFIG['language']}.
 Write natural spoken Hinglish, energetic and practical, suitable for Indian contractors, architects, business owners and fitout clients.
-Avoid generic filler. Give specific numbers, checklists and practical examples.
+Avoid generic filler. Give specific numbers, checklists and practical examples (use realistic Indian market context).
 
 Topic: {topic}
 
@@ -85,23 +90,24 @@ Return ONLY valid JSON (no markdown fences) in this exact format:
 """
 
 
-def call_gemini(topic):
-    prompt = build_prompt(topic)
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{CONFIG['gemini_model']}:generateContent?key={GEMINI_KEY}"
-    )
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 4096},
-    }
-    r = requests.post(url, json=payload, timeout=90)
-    if r.status_code != 200:
-        raise RuntimeError(f"Gemini error {r.status_code}: {r.text[:500]}")
-    text = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-    text = re.sub(r"^```json\s*", "", text)
-    text = re.sub(r"^```\s*", "", text)
-    text = re.sub(r"\s*```$", "", text)
+def extract_text_from_gemini_response(data):
+    candidates = data.get("candidates", [])
+    if not candidates:
+        raise RuntimeError("No candidates returned from Gemini")
+    parts = candidates[0].get("content", {}).get("parts", [])
+    if not parts:
+        raise RuntimeError("No content parts returned from Gemini")
+    texts = []
+    for p in parts:
+        if "text" in p:
+            texts.append(p["text"])
+    return "".join(texts).strip()
+
+
+def parse_json_script(text):
+    text = re.sub(r"^```json\s*", "", text, flags=re.S)
+    text = re.sub(r"^```\s*", "", text, flags=re.S)
+    text = re.sub(r"\s*```$", "", text, flags=re.S)
     m = re.search(r"\{.*\}", text, re.S)
     if not m:
         raise RuntimeError(f"Invalid JSON from Gemini: {text[:300]}")
@@ -111,8 +117,110 @@ def call_gemini(topic):
     return data
 
 
+def get_model_list():
+    models = []
+    if CONFIG.get("gemini_model"):
+        models.append(CONFIG["gemini_model"])
+    for m in CONFIG.get("gemini_models", []):
+        if m not in models:
+            models.append(m)
+    return models
+
+
+def call_gemini(topic):
+    prompt = build_prompt(topic)
+    models = get_model_list()
+    max_retries = int(CONFIG.get("max_retries_per_model", 3))
+    max_tokens = int(CONFIG.get("max_output_tokens", 8192))
+    thinking_level = CONFIG.get("thinking_level", "MINIMAL")
+
+    # Define the JSON schema for guaranteed structured output
+    response_schema = {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string"},
+            "description": {"type": "string"},
+            "tags": {
+                "type": "array",
+                "items": {"type": "string"}
+            },
+            "scenes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "narration": {"type": "string"},
+                        "visual_query": {"type": "string"}
+                    },
+                    "required": ["narration", "visual_query"]
+                }
+            }
+        },
+        "required": ["title", "description", "tags", "scenes"]
+    }
+
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.7,
+            "maxOutputTokens": max_tokens,
+            "responseMimeType": "application/json",
+            "responseSchema": response_schema,
+            "thinkingConfig": {
+                "thinkingLevel": thinking_level
+            }
+        },
+    }
+
+    for model_idx, model_name in enumerate(models, start=1):
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_name}:generateContent?key={GEMINI_KEY}"
+        )
+        print(f"\n=== Trying model {model_idx}/{len(models)}: {model_name} ===")
+
+        for attempt in range(1, max_retries + 1):
+            try:
+                r = requests.post(url, json=payload, timeout=90)
+
+                if r.status_code == 200:
+                    text = extract_text_from_gemini_response(r.json())
+                    data = parse_json_script(text)
+                    print(f"✅ Success with model: {model_name} (attempt {attempt})")
+                    return data
+
+                elif r.status_code in (429, 500, 502, 503, 504):
+                    wait = (2 ** attempt) + random.uniform(0.5, 1.5)
+                    print(
+                        f"⚠️ {model_name} busy ({r.status_code}), "
+                        f"attempt {attempt}/{max_retries}, waiting {wait:.1f}s..."
+                    )
+                    time.sleep(wait)
+
+                elif r.status_code == 404:
+                    print(f"❌ Model {model_name} not available (404). Moving to next model...")
+                    break
+
+                else:
+                    print(f"❌ {model_name} error {r.status_code}: {r.text[:300]}")
+                    break
+
+            except Exception as e:
+                wait = (2 ** attempt)
+                print(f"⚠️ {model_name} attempt {attempt} exception: {e}. Waiting {wait}s...")
+                time.sleep(wait)
+
+        print(f"➡️ Switching away from {model_name} to next model...")
+
+    raise RuntimeError("All Gemini models failed after retries. Please try again later.")
+
+
 async def tts_scene(text, out_mp3):
-    comm = edge_tts.Communicate(text, CONFIG["tts_voice"], rate=CONFIG["tts_rate"])
+    comm = edge_tts.Communicate(
+        text,
+        CONFIG["tts_voice"],
+        rate=CONFIG["tts_rate"]
+    )
     await comm.save(out_mp3)
 
 
@@ -139,6 +247,10 @@ def fetch_pixabay_video(query):
                 "safesearch": "true",
             }
             r = requests.get(url, params=params, timeout=30)
+            if r.status_code == 429:
+                print("Pixabay rate limit (429), waiting 5s...")
+                time.sleep(5)
+                continue
             if r.status_code != 200:
                 continue
             hits = r.json().get("hits", [])
@@ -146,7 +258,8 @@ def fetch_pixabay_video(query):
             for hit in hits:
                 vids = hit.get("videos", {})
                 for size in ("large", "medium", "small"):
-                    link = vids.get(size, {}).get("url")
+                    v = vids.get(size, {})
+                    link = v.get("url")
                     if link:
                         return link
         except Exception as e:
@@ -170,10 +283,11 @@ def download_file(url, out_path):
 
 def find_devanagari_font(size):
     patterns = [
+        "/usr/share/fonts/**/NotoSansDevanagari*.ttf",
         "/usr/share/fonts/**/*Devanagari*.ttf",
         "/usr/share/fonts/**/*Lohit*Devanagari*.ttf",
-        "/usr/share/fonts/**/*NotoSans*.ttf",
-        "/usr/share/fonts/**/*DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/**/NotoSans*.ttf",
+        "/usr/share/fonts/**/DejaVuSans-Bold.ttf",
     ]
     for p in patterns:
         found = glob.glob(p, recursive=True)
@@ -186,25 +300,35 @@ def find_devanagari_font(size):
 
 
 def make_caption_png(text, out_png, is_short=True):
-    img = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    w, h = WIDTH, HEIGHT
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    font_size = 58 if is_short else 62
+
+    font_size = 58 if is_short else 58
     font = find_devanagari_font(font_size)
-    max_chars = 24 if is_short else 52
+
+    max_chars = 24 if is_short else 50
     lines = textwrap.wrap(text, width=max_chars)[:4]
     line_h = int(font_size * 1.35)
     total_h = line_h * len(lines) + 50
-    box_top = HEIGHT - total_h - (260 if is_short else 120)
+
+    box_top = h - total_h - (260 if is_short else 120)
+    box_left = 50
+    box_right = w - 50
     draw.rounded_rectangle(
-        [50, box_top, WIDTH - 50, box_top + total_h],
-        radius=24, fill=(0, 0, 0, 175)
+        [box_left, box_top, box_right, box_top + total_h],
+        radius=24,
+        fill=(0, 0, 0, 180)
     )
+
     y = box_top + 25
     for line in lines:
         bbox = draw.textbbox((0, 0), line, font=font)
-        x = (WIDTH - (bbox[2] - bbox[0])) // 2
+        tw = bbox[2] - bbox[0]
+        x = (w - tw) // 2
         draw.text((x, y), line, font=font, fill=(255, 255, 255, 255))
         y += line_h
+
     img.save(out_png)
 
 
@@ -228,7 +352,9 @@ def render_scene(idx, scene, work_dir):
 
     clip_path = os.path.join(work_dir, f"clip_{idx}.mp4")
     video_url = fetch_pixabay_video(scene.get("visual_query", "construction"))
-    has_clip = download_file(video_url, clip_path) if video_url else False
+    has_clip = False
+    if video_url:
+        has_clip = download_file(video_url, clip_path)
 
     caption_png = os.path.join(work_dir, f"caption_{idx}.png")
     make_caption_png(scene["narration"], caption_png, is_short=(FORMAT == "short"))
@@ -237,6 +363,7 @@ def render_scene(idx, scene, work_dir):
     make_fallback_bg(fallback_png, scene.get("visual_query", "construction"))
 
     out_scene = os.path.join(work_dir, f"scene_{idx}.mp4")
+
     scale_crop = (
         f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
         f"crop={WIDTH}:{HEIGHT},fps={TARGET_FPS},"
@@ -271,7 +398,7 @@ def render_scene(idx, scene, work_dir):
             "-c:a", "aac", "-b:a", "128k",
             "-shortest", out_scene
         ]
-    run(cmd)
+    run_ffmpeg(cmd)
     return out_scene
 
 
@@ -280,11 +407,15 @@ def concat_scenes(scene_files, out_file, work_dir):
     with open(list_file, "w") as f:
         for sf in scene_files:
             f.write(f"file '{os.path.abspath(sf)}'\n")
-    run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_file, "-c", "copy", out_file])
+    run_ffmpeg([
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+        "-i", list_file, "-c", "copy", out_file
+    ])
 
 
 def make_thumbnail(title, out_jpg):
-    img = Image.new("RGB", (1280, 720), (10, 20, 35))
+    w, h = (1280, 720)
+    img = Image.new("RGB", (w, h), (10, 20, 35))
     draw = ImageDraw.Draw(img)
     font = find_devanagari_font(64)
     lines = textwrap.wrap(title, width=28)[:3]
@@ -324,8 +455,7 @@ def upload_youtube(video_path, meta, thumbnail_path=None):
         },
         "status": {
             "privacyStatus": CONFIG.get("privacy_status", "public"),
-            "selfDeclaredMadeForKids": False,
-            "containsSyntheticMedia": True
+            "selfDeclaredMadeForKids": False
         }
     }
 
@@ -377,7 +507,7 @@ def main():
     print("Final video ready:", final_path, os.path.getsize(final_path), "bytes")
 
     if DRY_RUN:
-        print("DRY_RUN=true -> skipping YouTube upload.")
+        print("DRY_RUN=true -> skipping YouTube upload. Download artifact to inspect.")
         return
 
     vid = upload_youtube(final_path, meta, thumb_path)
