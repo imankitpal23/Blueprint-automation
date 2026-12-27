@@ -1,0 +1,28 @@
+{
+  "channel_name": "Blueprint BOT",
+  "niche": "Construction and Commercial Fitouts (office, retail, clinic, restaurant)",
+  "language": "Hinglish: Hindi in Devanagari script for narration, English technical terms in English script (commercial fitout, false ceiling, MEP, HVAC, BOQ, drywall, glass partition, compliance, timeline, cost)",
+  "gemini_model": "gemini-3.5-flash-lite",
+  "tts_voice": "hi-IN-MadhurNeural",
+  "tts_rate": "+5%",
+  "privacy_status": "public",
+  "default_topics": [
+    "Commercial office fitout mein 3 sabse mehnge mistakes",
+    "1000 sq ft office fitout ka real cost breakdown",
+    "False ceiling aur MEP coordination ka secret",
+    "Glass partition vs drywall: commercial fitout mein kaunsa choose karein?",
+    "Fire NOC aur commercial fitout compliance checklist",
+    "Retail store fitout timeline: 30 din ka practical plan",
+    "Clinic fitout mein flooring aur hygiene compliance rules",
+    "Restaurant commercial kitchen fitout ke 5 must-have points",
+    "BOQ mein contractor kin cheezon mein hidden cost chhupata hai?",
+    "HVAC ducting aur ceiling height ka fitout optimization"
+  ],
+  "pixabay_fallback_queries": [
+    "construction site",
+    "office interior",
+    "architecture building",
+    "industrial interior",
+    "engineering blueprint"
+  ]
+}
