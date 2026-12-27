@@ -32,6 +32,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -44,12 +45,12 @@ jobs:
       - name: Install FFmpeg and Devanagari fonts
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-deva fonts-noto-core
+          sudo apt-get install -y ffmpeg fonts-deva fonts-noto-core libraqm0
 
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      - name: Determine format and dry run
+      - name: Determine format, dry run and topic
         id: cfg
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -80,6 +81,7 @@ jobs:
 
       - name: Upload rendered video artifact
         uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: rendered-${{ steps.cfg.outputs.format }}
           path: |
