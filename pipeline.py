@@ -134,16 +134,12 @@ def call_gemini(topic):
     max_tokens = int(CONFIG.get("max_output_tokens", 8192))
     thinking_level = CONFIG.get("thinking_level", "MINIMAL")
 
-    # Define the JSON schema for guaranteed structured output
     response_schema = {
         "type": "object",
         "properties": {
             "title": {"type": "string"},
             "description": {"type": "string"},
-            "tags": {
-                "type": "array",
-                "items": {"type": "string"}
-            },
+            "tags": {"type": "array", "items": {"type": "string"}},
             "scenes": {
                 "type": "array",
                 "items": {
@@ -166,9 +162,7 @@ def call_gemini(topic):
             "maxOutputTokens": max_tokens,
             "responseMimeType": "application/json",
             "responseSchema": response_schema,
-            "thinkingConfig": {
-                "thinkingLevel": thinking_level
-            }
+            "thinkingConfig": {"thinkingLevel": thinking_level}
         },
     }
 
@@ -186,42 +180,53 @@ def call_gemini(topic):
                 if r.status_code == 200:
                     text = extract_text_from_gemini_response(r.json())
                     data = parse_json_script(text)
-                    print(f"✅ Success with model: {model_name} (attempt {attempt})")
+                    print(f"Success with model: {model_name} (attempt {attempt})")
                     return data
 
                 elif r.status_code in (429, 500, 502, 503, 504):
                     wait = (2 ** attempt) + random.uniform(0.5, 1.5)
-                    print(
-                        f"⚠️ {model_name} busy ({r.status_code}), "
-                        f"attempt {attempt}/{max_retries}, waiting {wait:.1f}s..."
-                    )
+                    print(f"{model_name} busy ({r.status_code}), attempt {attempt}/{max_retries}, waiting {wait:.1f}s...")
                     time.sleep(wait)
 
                 elif r.status_code == 404:
-                    print(f"❌ Model {model_name} not available (404). Moving to next model...")
+                    print(f"Model {model_name} not available (404). Moving to next model...")
                     break
 
                 else:
-                    print(f"❌ {model_name} error {r.status_code}: {r.text[:300]}")
+                    print(f"{model_name} error {r.status_code}: {r.text[:300]}")
                     break
 
             except Exception as e:
                 wait = (2 ** attempt)
-                print(f"⚠️ {model_name} attempt {attempt} exception: {e}. Waiting {wait}s...")
+                print(f"{model_name} attempt {attempt} exception: {e}. Waiting {wait}s...")
                 time.sleep(wait)
 
-        print(f"➡️ Switching away from {model_name} to next model...")
+        print(f"Switching away from {model_name} to next model...")
 
     raise RuntimeError("All Gemini models failed after retries. Please try again later.")
 
 
 async def tts_scene(text, out_mp3):
-    comm = edge_tts.Communicate(
-        text,
-        CONFIG["tts_voice"],
-        rate=CONFIG["tts_rate"]
-    )
-    await comm.save(out_mp3)
+    last_err = None
+    for attempt in range(1, 6):  # 5 attempts
+        try:
+            comm = edge_tts.Communicate(
+                text,
+                CONFIG["tts_voice"],
+                rate=CONFIG["tts_rate"],
+                max_retries=3,
+                retry_delay=2.0,
+            )
+            await comm.save(out_mp3)
+            if os.path.getsize(out_mp3) > 1000:
+                print(f"TTS ok: {CONFIG['tts_voice']} attempt={attempt}")
+                return
+        except Exception as e:
+            last_err = e
+            wait = 2 ** attempt
+            print(f"TTS fail attempt={attempt}: {e}. Waiting {wait}s...")
+            await asyncio.sleep(wait)
+    raise RuntimeError(f"TTS failed after all retries: {last_err}")
 
 
 def audio_duration(path):
@@ -304,7 +309,7 @@ def make_caption_png(text, out_png, is_short=True):
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    font_size = 58 if is_short else 58
+    font_size = 58
     font = find_devanagari_font(font_size)
 
     max_chars = 24 if is_short else 50
