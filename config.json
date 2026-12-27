@@ -11,6 +11,8 @@
     "gemini-2.5-flash"
   ],
   "max_retries_per_model": 3,
+  "max_output_tokens": 8192,
+  "thinking_level": "MINIMAL",
   "tts_voice": "hi-IN-MadhurNeural",
   "tts_rate": "+5%",
   "privacy_status": "public",
