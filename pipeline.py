@@ -214,8 +214,6 @@ async def tts_scene(text, out_mp3):
                 text,
                 CONFIG["tts_voice"],
                 rate=CONFIG["tts_rate"],
-                max_retries=3,
-                retry_delay=2.0,
             )
             await comm.save(out_mp3)
             if os.path.getsize(out_mp3) > 1000:
