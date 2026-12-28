@@ -4,10 +4,10 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import textwrap
 import time
-import urllib.parse
 
 import edge_tts
 import requests
@@ -16,20 +16,42 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
+try:
+    from gtts import gTTS
+except Exception:
+    gTTS = None
+
+try:
+    from google.cloud import texttospeech
+except Exception:
+    texttospeech = None
+
 CONFIG = json.load(open("config.json", encoding="utf-8"))
 
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
-COVERR_KEY = os.environ.get("COVERR_API_KEY", "")
+COVERR_KEY = os.environ.get("COVERR_API_KEY", "").strip()
 CLIENT_ID = os.environ["YOUTUBE_CLIENT_ID"]
 CLIENT_SECRET = os.environ["YOUTUBE_CLIENT_SECRET"]
 REFRESH_TOKEN = os.environ["YOUTUBE_REFRESH_TOKEN"]
 
-FORMAT = os.environ.get("FORMAT", "short").lower()
 DRY_RUN = os.environ.get("DRY_RUN", "true").lower() == "true"
 TOPIC = os.environ.get("TOPIC", "").strip()
+TOTAL_PARTS_INPUT = int(os.environ.get("TOTAL_PARTS", "0") or "0")
+RESET_SERIES = os.environ.get("RESET_SERIES", "false").lower() == "true"
 
-WIDTH, HEIGHT = (1080, 1920) if FORMAT == "short" else (1920, 1080)
+GOOGLE_TTS_CREDENTIALS_JSON = os.environ.get("GOOGLE_TTS_CREDENTIALS", "").strip()
+if GOOGLE_TTS_CREDENTIALS_JSON:
+    cred_path = "/tmp/tts_credentials.json"
+    with open(cred_path, "w", encoding="utf-8") as f:
+        f.write(GOOGLE_TTS_CREDENTIALS_JSON)
+    os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = cred_path
+
+STATE_FILE = "series_state.json"
+SERIES_DIR = "series_files"
+WIDTH, HEIGHT = 1080, 1920
 TARGET_FPS = 30
+
+USED_COVERR_URLS = set()
 
 
 def run_ffmpeg(cmd):
@@ -41,56 +63,143 @@ def run_ffmpeg(cmd):
     return res
 
 
+def load_state():
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"active_series": None}
+
+
+def save_state(state):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+def clean_series_files():
+    os.makedirs(SERIES_DIR, exist_ok=True)
+    for p in glob.glob(os.path.join(SERIES_DIR, "part_*.mp4")):
+        try:
+            os.remove(p)
+        except Exception:
+            pass
+
+
 def pick_topic():
     if TOPIC and TOPIC.lower() not in ("none", "null"):
         return TOPIC
     return random.choice(CONFIG["default_topics"])
 
 
-def build_prompt(topic):
-    if FORMAT == "short":
-        structure = (
-            "Create a YouTube Short script of 35-50 seconds total.\n"
-            "4 to 5 scenes only. Each scene narration must be 1-2 short sentences (15-25 words) for fast pacing.\n"
-            "Scene 1 must be a strong 3-second hook.\n"
-            "Middle scenes give 2-3 sharp practical insights.\n"
-            "Last scene must give a cliffhanger/CTA pointing to the detailed long video."
-        )
+def build_series_plan_prompt(topic, min_parts, max_parts, forced_parts):
+    if forced_parts > 0:
+        part_rule = f"total_parts MUST be exactly {forced_parts}."
     else:
-        structure = (
-            "Create a detailed YouTube long-form video script of 5 to 7 minutes total.\n"
-            "10 to 14 scenes. Each scene narration must be 3-5 sentences (45-70 words).\n"
-            "Include practical cost breakdown, timeline, compliance points and 3 mistakes/cost-saving tips.\n"
-            "End with a clear summary and CTA."
+        part_rule = (
+            f"Decide total_parts between {min_parts} and {max_parts} based on how many parts "
+            "are genuinely needed to cover this topic completely with practical depth."
         )
 
     return f"""
-You are a YouTube scriptwriter for a channel called "{CONFIG['channel_name']}".
+You are a YouTube Shorts series planner for channel "{CONFIG['channel_name']}".
 Niche: {CONFIG['niche']}.
-
 Topic: {topic}
 
-{structure}
+{part_rule}
+
+The series must give viewers COMPLETE knowledge on the topic across sequential 35-50 second Shorts.
+Each part must be self-contained, flow from the previous part, and the last part must wrap up with final checklist + CTA to watch the full compiled video.
 
 STRICT LANGUAGE RULES:
-1. "narration": Natural spoken Hinglish (Hindi in Devanagari script + English technical words). This is ONLY for voiceover.
-2. "caption": MUST be 100% PURE ENGLISH ONLY. 4 to 8 words. NO Hindi, NO Devanagari, NO Roman Hindi/Hinglish words (DO NOT use words like kaise, karein, mein, aur, ke, ki, ka, ko, se, hai, hone, wale, kyun, kya, etc.).
-   Good examples: "3 costly office fitout mistakes", "Check fire NOC compliance first", "False ceiling vs MEP conflict".
-3. "thumbnail_text": MUST be 100% PURE ENGLISH ONLY, 2-5 words, uppercase friendly.
-4. "title": Catchy Hinglish/English title (max 90 chars).
-5. "visual_query": short English stock search query (2-4 words) describing a concrete scene (e.g., "modern office ceiling", "glass partition construction", "HVAC duct installation").
+- "series_title": PURE ENGLISH ONLY, catchy, max 60 chars.
+- "series_plan": array of exactly total_parts PURE ENGLISH strings (6-10 words each), sequential, covering the full topic.
+- "part_title": PURE ENGLISH ONLY, max 60 chars for Part 1.
+- "part_summary": PURE ENGLISH, 1 short sentence summary of Part 1.
+- "narration": spoken Hinglish (Devanagari Hindi + English technical words) for TTS voiceover.
+- "caption": PURE ENGLISH ONLY, 4-8 words, punchy subtitle. NO Hindi/Devanagari/Roman Hindi words.
+- "visual_query": MUST be 1-2 simple broad English visual words that exist in stock video libraries like Coverr (examples: "office", "construction", "building", "interior", "architecture", "ceiling", "lighting", "blueprint"). Do NOT use abstract/specific technical terms like "Fire NOC" or "BOQ".
+- "description": Hinglish SEO description with hashtags + credit 'Stock footage provided by Coverr'.
 
-Return ONLY valid JSON in this exact format:
+Return ONLY valid JSON:
 {{
-  "title": "Catchy title",
-  "thumbnail_text": "PURE ENGLISH THUMBNAIL TEXT",
-  "description": "SEO description with hashtags and credit 'Visuals provided by Coverr / Free image APIs'",
+  "total_parts": 0,
+  "series_title": "PURE ENGLISH SERIES TITLE",
+  "series_plan": ["Part 1 focus...", "Part 2 focus..."],
+  "part_title": "PURE ENGLISH PART 1 TITLE",
+  "part_summary": "PURE ENGLISH ONE LINE SUMMARY",
+  "description": "SEO description",
   "tags": ["tag1", "tag2", "tag3", "tag4", "tag5", "tag6", "tag7", "tag8"],
   "scenes": [
     {{
-      "narration": "Spoken Hinglish line in Devanagari Hindi + English technical words",
-      "caption": "PURE ENGLISH subtitle text (4-8 words, no Hindi/Hinglish)",
-      "visual_query": "short English visual search query (2-4 words)"
+      "narration": "Hinglish narration",
+      "caption": "PURE ENGLISH SUBTITLE",
+      "visual_query": "office"
+    }}
+  ]
+}}
+"""
+
+
+def build_next_part_prompt(topic, series_title, plan, prev_parts, part_no, total_parts):
+    prev_summary = "\n".join(
+        f"- Part {p['part']}: {p['title']} — {p.get('summary', '')}"
+        for p in prev_parts
+    )
+    this_focus = plan[part_no - 1] if 0 < part_no <= len(plan) else "Continue series"
+
+    if part_no < total_parts:
+        ending = (
+            f"This is Part {part_no} of {total_parts}. Do NOT repeat previous parts. "
+            f"End with a strong cliffhanger leading into Part {part_no + 1}."
+        )
+    else:
+        ending = (
+            f"This is the FINAL part ({part_no} of {total_parts}). Cover remaining points fully, "
+            "give final checklist/takeaway, and CTA to watch the full compiled video."
+        )
+
+    return f"""
+You are writing Part {part_no}/{total_parts} of a sequential YouTube Shorts series.
+Channel: "{CONFIG['channel_name']}"
+Niche: {CONFIG['niche']}
+Topic: {topic}
+Series title: {series_title}
+
+Full series plan:
+{json.dumps(plan, ensure_ascii=False, indent=2)}
+
+Focus for THIS part: {this_focus}
+
+Previous parts already done:
+{prev_summary}
+
+{ending}
+
+Rules:
+- 4 to 5 scenes, each 1-2 short spoken sentences (15-25 words).
+- Strictly no repetition from previous parts.
+- "narration": spoken Hinglish (Devanagari Hindi + English technical words) for TTS.
+- "caption": PURE ENGLISH ONLY, 4-8 words, no Hindi/Roman Hindi words.
+- "visual_query": MUST be 1-2 simple broad English visual words that exist in Coverr (examples: "office", "construction", "building", "interior", "architecture", "ceiling", "lighting", "blueprint").
+- "part_title": PURE ENGLISH ONLY, max 60 chars.
+- "part_summary": PURE ENGLISH one sentence.
+
+Return ONLY valid JSON:
+{{
+  "total_parts": {total_parts},
+  "series_title": "{series_title}",
+  "series_plan": {json.dumps(plan, ensure_ascii=False)},
+  "part_title": "PURE ENGLISH PART TITLE",
+  "part_summary": "PURE ENGLISH ONE LINE SUMMARY",
+  "description": "Hinglish SEO description with hashtags and credit 'Stock footage provided by Coverr'",
+  "tags": ["tag1", "tag2", "tag3", "tag4", "tag5", "tag6", "tag7", "tag8"],
+  "scenes": [
+    {{
+      "narration": "Hinglish narration",
+      "caption": "PURE ENGLISH SUBTITLE",
+      "visual_query": "office"
     }}
   ]
 }}
@@ -107,17 +216,14 @@ def extract_text_from_gemini_response(data):
     return "".join(p["text"] for p in parts if "text" in p).strip()
 
 
-def sanitize_english_caption(caption, fallback_query="Commercial Fitout Insight"):
-    """Ensure caption has no Devanagari/Hindi; fallback to clean English."""
+def sanitize_english_caption(caption, fallback="Commercial Fitout Insight"):
     if not caption:
-        return fallback_query.title()
-    # Agar Devanagari mila toh hata do
+        return fallback.title()
     cleaned = re.sub(r"[\u0900-\u097F]+", "", caption).strip()
     cleaned = re.sub(r"\s+", " ", cleaned)
-    # Common Roman Hindi words check (basic safeguard)
     roman_hindi = r"\b(kaise|karein|mein|aur|ke|ki|ka|ko|se|hai|hone|wale|kyun|kya|kaunsa|kaunse|liye|karna|karte|hota|hoti|hain)\b"
     if re.search(roman_hindi, cleaned, re.I) or len(cleaned) < 3:
-        return fallback_query.title()
+        return fallback.title()
     return cleaned
 
 
@@ -136,9 +242,11 @@ def parse_json_script(text):
             scene.get("caption", ""),
             scene.get("visual_query", "Fitout Insight")
         )
-    data["thumbnail_text"] = sanitize_english_caption(
-        data.get("thumbnail_text", ""),
-        "FITOUT INSIGHTS"
+    data["series_title"] = sanitize_english_caption(
+        data.get("series_title", ""), "Commercial Fitout Series"
+    ).upper()
+    data["part_title"] = sanitize_english_caption(
+        data.get("part_title", ""), "Fitout Insights"
     ).upper()
     return data
 
@@ -148,8 +256,7 @@ def get_model_list():
     return list(dict.fromkeys(models))
 
 
-def call_gemini(topic):
-    prompt = build_prompt(topic)
+def call_gemini_prompt(prompt):
     models = get_model_list()
     max_retries = int(CONFIG.get("max_retries_per_model", 3))
     max_tokens = int(CONFIG.get("max_output_tokens", 8192))
@@ -158,8 +265,11 @@ def call_gemini(topic):
     response_schema = {
         "type": "object",
         "properties": {
-            "title": {"type": "string"},
-            "thumbnail_text": {"type": "string"},
+            "total_parts": {"type": "integer"},
+            "series_title": {"type": "string"},
+            "series_plan": {"type": "array", "items": {"type": "string"}},
+            "part_title": {"type": "string"},
+            "part_summary": {"type": "string"},
             "description": {"type": "string"},
             "tags": {"type": "array", "items": {"type": "string"}},
             "scenes": {
@@ -175,7 +285,10 @@ def call_gemini(topic):
                 }
             }
         },
-        "required": ["title", "thumbnail_text", "description", "tags", "scenes"]
+        "required": [
+            "total_parts", "series_title", "series_plan",
+            "part_title", "part_summary", "description", "tags", "scenes"
+        ]
     }
 
     payload = {
@@ -221,25 +334,68 @@ def call_gemini(topic):
     raise RuntimeError("All Gemini models failed.")
 
 
+async def _edge_tts_try(text, out_mp3):
+    comm = edge_tts.Communicate(
+        text,
+        CONFIG["tts_voice"],
+        rate=CONFIG["tts_rate"],
+    )
+    await comm.save(out_mp3)
+
+
 async def tts_scene(text, out_mp3):
-    last_err = None
-    for attempt in range(1, 6):
+    if texttospeech is not None and os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
         try:
-            comm = edge_tts.Communicate(
-                text,
-                CONFIG["tts_voice"],
-                rate=CONFIG["tts_rate"],
+            client = texttospeech.TextToSpeechClient()
+            synthesis_input = texttospeech.SynthesisInput(text=text)
+            voice_name = CONFIG.get("google_tts_voice", "hi-IN-Wavenet-B")
+            voice = texttospeech.VoiceSelectionParams(
+                language_code="hi-IN",
+                name=voice_name,
+                ssml_gender=texttospeech.SsmlVoiceGender.MALE
             )
-            await comm.save(out_mp3)
+            rate_str = CONFIG.get("tts_rate", "+5%").replace("%", "")
+            speaking_rate = 1.0 + (float(rate_str) / 100.0)
+            audio_config = texttospeech.AudioConfig(
+                audio_encoding=texttospeech.AudioEncoding.MP3,
+                speaking_rate=speaking_rate,
+                pitch=0.0
+            )
+            response = client.synthesize_speech(
+                input=synthesis_input, voice=voice, audio_config=audio_config
+            )
+            with open(out_mp3, "wb") as out:
+                out.write(response.audio_content)
             if os.path.getsize(out_mp3) > 1000:
-                print(f"TTS ok (attempt {attempt})")
+                print(f"TTS ok via Google Cloud TTS: {voice_name}")
+                return
+        except Exception as e:
+            print(f"Google Cloud TTS failed: {e}")
+
+    last_err = None
+    for attempt in range(1, 4):
+        try:
+            await _edge_tts_try(text, out_mp3)
+            if os.path.getsize(out_mp3) > 1000:
+                print(f"TTS ok via Edge-TTS (attempt {attempt})")
                 return
         except Exception as e:
             last_err = e
             wait = 2 ** attempt
-            print(f"TTS fail attempt {attempt}: {e}. Waiting {wait}s...")
+            print(f"Edge-TTS fail attempt {attempt}: {e}. Waiting {wait}s...")
             await asyncio.sleep(wait)
-    raise RuntimeError(f"TTS failed after retries: {last_err}")
+
+    if gTTS is not None:
+        try:
+            tts = gTTS(text=text, lang="hi", tld="co.in", slow=False)
+            tts.save(out_mp3)
+            if os.path.getsize(out_mp3) > 1000:
+                print("TTS ok via gTTS fallback")
+                return
+        except Exception as e:
+            print(f"gTTS failed: {e}")
+
+    raise RuntimeError(f"All TTS engines failed. Last Edge error: {last_err}")
 
 
 def audio_duration(path):
@@ -268,7 +424,7 @@ def get_english_font(size):
     return ImageFont.load_default()
 
 
-def download_file(url, out_path, min_bytes=10000):
+def download_file(url, out_path, min_bytes=50000):
     try:
         r = requests.get(
             url,
@@ -281,187 +437,142 @@ def download_file(url, out_path, min_bytes=10000):
             for chunk in r.iter_content(1024 * 64):
                 if chunk:
                     f.write(chunk)
-        return os.path.getsize(out_path) > min_bytes
+        size = os.path.getsize(out_path)
+        print(f"Downloaded {out_path}: {size} bytes")
+        return size > min_bytes
     except Exception as e:
         print("Download failed:", e)
         return False
 
 
-def extract_coverr_url(hit):
-    urls = hit.get("urls") or {}
-    if isinstance(urls, dict):
-        for k in ("mp4_download", "mp4", "mp4_preview", "video"):
-            if urls.get(k):
-                return urls[k]
-    for k in ("download_url", "video_url", "url"):
-        if hit.get(k):
-            return hit[k]
+def find_mp4_urls(obj):
+    urls = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, str) and ".mp4" in v.lower() and v.lower().startswith("http"):
+                urls.append((k, v))
+            else:
+                urls.extend(find_mp4_urls(v))
+    elif isinstance(obj, list):
+        for item in obj:
+            urls.extend(find_mp4_urls(item))
+    return urls
+
+
+def pick_best_mp4(hit):
+    found = find_mp4_urls(hit)
+    if not found:
+        return None
+    priority = ["mp4_download", "mp4", "mp4_preview", "video", "url"]
+    for p in priority:
+        for k, v in found:
+            if p in k.lower():
+                return v
+    return found[0][1]
+
+
+def extract_hits_from_json(js):
+    if isinstance(js, list):
+        return js
+    if isinstance(js, dict):
+        for key in ("hits", "videos", "results", "data", "items"):
+            val = js.get(key)
+            if isinstance(val, list):
+                return val
+    return []
+
+
+def request_coverr(query=None, page_size=20):
+    if not COVERR_KEY:
+        raise RuntimeError("COVERR_API_KEY missing in GitHub Secrets!")
+
+    endpoints = [
+        "https://api.coverr.co/videos",
+        "https://api.coverr.co/v3/videos",
+    ]
+    headers_options = [
+        {"Authorization": f"Bearer {COVERR_KEY}", "User-Agent": "Mozilla/5.0"},
+        {"x-api-key": COVERR_KEY, "User-Agent": "Mozilla/5.0"},
+        {"Authorization": COVERR_KEY, "User-Agent": "Mozilla/5.0"},
+    ]
+
+    for base in endpoints:
+        for headers in headers_options:
+            params = {"page_size": page_size}
+            if query:
+                params["query"] = query
+            try:
+                r = requests.get(base, headers=headers, params=params, timeout=30)
+                print(f"Coverr {base} query='{query}' status={r.status_code}")
+                if r.status_code == 200:
+                    js = r.json()
+                    hits = extract_hits_from_json(js)
+                    print(f"Coverr hits: {len(hits)}")
+                    if hits:
+                        return hits
+                elif r.status_code == 429:
+                    print("Coverr rate limit 429, waiting 5s...")
+                    time.sleep(5)
+                elif r.status_code in (401, 403):
+                    print(f"Coverr auth issue {r.status_code}: {r.text[:200]}")
+            except Exception as e:
+                print("Coverr request exception:", e)
+    return []
+
+
+def pick_unused_coverr_url(hits):
+    if not hits:
+        return None
+    random.shuffle(hits)
+    vertical = [h for h in hits if isinstance(h, dict) and h.get("is_vertical")]
+    ordered = vertical + [h for h in hits if h not in vertical]
+    for hit in ordered:
+        link = pick_best_mp4(hit)
+        if link and link not in USED_COVERR_URLS:
+            USED_COVERR_URLS.add(link)
+            return link
+    # if all already used, allow reuse as last resort
+    for hit in ordered:
+        link = pick_best_mp4(hit)
+        if link:
+            USED_COVERR_URLS.add(link)
+            return link
     return None
 
 
 def fetch_coverr_video(query):
-    if not COVERR_KEY:
-        return None
-    queries = [query] + CONFIG.get("coverr_fallback_queries", [])
-    headers_list = [
-        {"Authorization": f"Bearer {COVERR_KEY}", "User-Agent": "Mozilla/5.0"},
-        {"x-api-key": COVERR_KEY, "User-Agent": "Mozilla/5.0"},
-    ]
-    for q in queries:
-        for headers in headers_list:
-            try:
-                r = requests.get(
-                    "https://api.coverr.co/videos",
-                    headers=headers,
-                    params={"query": q, "page_size": 10},
-                    timeout=30
-                )
-                if r.status_code == 200:
-                    hits = r.json().get("hits", [])
-                    random.shuffle(hits)
-                    if FORMAT == "short":
-                        ordered = [h for h in hits if h.get("is_vertical")] + hits
-                    else:
-                        ordered = [h for h in hits if not h.get("is_vertical")] + hits
-                    for hit in ordered:
-                        link = extract_coverr_url(hit)
-                        if link:
-                            print(f"Coverr clip found for '{q}'")
-                            return link
-                elif r.status_code == 429:
-                    time.sleep(5)
-            except Exception as e:
-                print("Coverr error:", e)
-    return None
+    q_clean = re.sub(r"[^a-zA-Z0-9\s]", " ", query or "").strip().lower()
+    words = [w for w in q_clean.split() if w]
+    core_kw = words[0] if words else "office"
 
+    search_queries = []
+    if q_clean:
+        search_queries.append(q_clean)
+    if core_kw not in search_queries:
+        search_queries.append(core_kw)
+    for kw in CONFIG.get("coverr_keyword_pool", ["office", "construction", "building"]):
+        if kw not in search_queries:
+            search_queries.append(kw)
 
-def fetch_pollinations_image(query, out_path):
-    prompt = (
-        f"{query}, modern commercial construction and commercial office fitout, "
-        "photorealistic architectural interior, cinematic lighting, high detail, 8k"
+    # 1) Query-based search strictly on Coverr
+    for sq in search_queries:
+        hits = request_coverr(query=sq, page_size=20)
+        link = pick_unused_coverr_url(hits)
+        if link:
+            print(f"Selected Coverr clip for query '{sq}': {link[:120]}")
+            return link
+
+    # 2) Coverr main/popular feed (still Coverr only)
+    hits = request_coverr(query=None, page_size=30)
+    link = pick_unused_coverr_url(hits)
+    if link:
+        print(f"Selected Coverr main feed clip: {link[:120]}")
+        return link
+
+    raise RuntimeError(
+        f"Coverr se koi clip nahi mila (query='{query}'). "
+        "COVERR_API_KEY, rate limit ya account access check karo."
     )
-    encoded = urllib.parse.quote(prompt)
-    for attempt in range(1, 3):
-        seed = random.randint(1, 999999)
-        url = (
-            f"https://image.pollinations.ai/prompt/{encoded}"
-            f"?width={WIDTH}&height={HEIGHT}&nologo=true&seed={seed}&model=flux"
-        )
-        try:
-            if download_file(url, out_path, min_bytes=15000):
-                print("Pollinations image OK")
-                return True
-        except Exception as e:
-            print("Pollinations error:", e)
-        time.sleep(2)
-    return False
-
-
-def fetch_openverse_image(query, out_path):
-    try:
-        r = requests.get(
-            "https://api.openverse.org/v1/images/",
-            params={"q": query, "page_size": 5, "mature": "false"},
-            headers={"User-Agent": "BlueprintBot/1.0"},
-            timeout=30
-        )
-        if r.status_code == 200:
-            results = r.json().get("results", [])
-            random.shuffle(results)
-            for item in results:
-                img_url = item.get("url")
-                if img_url and download_file(img_url, out_path, min_bytes=12000):
-                    print("Openverse image OK")
-                    return True
-    except Exception as e:
-        print("Openverse error:", e)
-    return False
-
-
-def fetch_wikimedia_image(query, out_path):
-    try:
-        params = {
-            "action": "query",
-            "generator": "search",
-            "gsrsearch": query,
-            "gsrnamespace": 6,
-            "gsrlimit": 5,
-            "prop": "imageinfo",
-            "iiprop": "url|mime",
-            "iiurlwidth": WIDTH,
-            "format": "json"
-        }
-        r = requests.get(
-            "https://commons.wikimedia.org/w/api.php",
-            params=params,
-            headers={"User-Agent": "BlueprintBot/1.0"},
-            timeout=30
-        )
-        if r.status_code == 200:
-            pages = r.json().get("query", {}).get("pages", {})
-            items = list(pages.values())
-            random.shuffle(items)
-            for page in items:
-                infos = page.get("imageinfo", [])
-                if not infos:
-                    continue
-                if not infos[0].get("mime", "").startswith("image/"):
-                    continue
-                img_url = infos[0].get("thumburl") or infos[0].get("url")
-                if img_url and download_file(img_url, out_path, min_bytes=12000):
-                    print("Wikimedia image OK")
-                    return True
-    except Exception as e:
-        print("Wikimedia error:", e)
-    return False
-
-
-def fetch_picsum_image(out_path):
-    try:
-        seed = random.randint(1, 999999)
-        url = f"https://picsum.photos/{WIDTH}/{HEIGHT}?random={seed}"
-        if download_file(url, out_path, min_bytes=12000):
-            print("Picsum image OK")
-            return True
-    except Exception as e:
-        print("Picsum error:", e)
-    return False
-
-
-def make_clean_fallback_bg(out_png):
-    img = Image.new("RGB", (WIDTH, HEIGHT), (12, 22, 38))
-    draw = ImageDraw.Draw(img)
-    step = 90
-    for x in range(0, WIDTH, step):
-        draw.line([(x, 0), (x, HEIGHT)], fill=(24, 44, 70), width=1)
-    for y in range(0, HEIGHT, step):
-        draw.line([(0, y), (WIDTH, y)], fill=(24, 44, 70), width=1)
-    font = get_english_font(44)
-    draw.text((70, HEIGHT - 160), "BLUEPRINT BOT", font=font, fill=(120, 190, 255))
-    img.save(out_png)
-
-
-def fetch_visual(scene, idx, work_dir):
-    query = (scene.get("visual_query") or "construction site").strip()
-    clip_path = os.path.join(work_dir, f"clip_{idx}.mp4")
-
-    video_url = fetch_coverr_video(query)
-    if video_url and download_file(video_url, clip_path, min_bytes=50000):
-        return "video", clip_path
-
-    image_path = os.path.join(work_dir, f"image_{idx}.jpg")
-    if fetch_pollinations_image(query, image_path):
-        return "image", image_path
-    if fetch_openverse_image(query, image_path):
-        return "image", image_path
-    if fetch_wikimedia_image(query, image_path):
-        return "image", image_path
-    if fetch_picsum_image(image_path):
-        return "image", image_path
-
-    fallback_png = os.path.join(work_dir, f"fallback_{idx}.png")
-    make_clean_fallback_bg(fallback_png)
-    return "image", fallback_png
 
 
 def seconds_to_ass_time(seconds):
@@ -471,10 +582,10 @@ def seconds_to_ass_time(seconds):
     return f"{h}:{m:02d}:{s:05.2f}"
 
 
-def write_ass_file(scenes, work_dir, out_ass):
-    font_size = 58 if FORMAT == "short" else 52
-    margin_v = 260 if FORMAT == "short" else 120
-    max_chars = 24 if FORMAT == "short" else 48
+def write_ass_file(scenes, work_dir, out_ass, series_title, part_no, total_parts):
+    font_size = 58
+    margin_v = 260
+    max_chars = 24
 
     lines = [
         "[Script Info]",
@@ -488,6 +599,7 @@ def write_ass_file(scenes, work_dir, out_ass):
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
         f"Style: Default,DejaVu Sans,{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,40,40,{margin_v},1",
+        "Style: Header,DejaVu Sans,40,&H0000FFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,0,8,40,40,110,1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
@@ -510,6 +622,11 @@ def write_ass_file(scenes, work_dir, out_ass):
         lines.append(f"Dialogue: 0,{start},{end},Default,,0,0,0,,{ass_text}")
         current += dur
 
+    header_text = f"PART {part_no}/{total_parts} • {series_title[:38]}"
+    lines.append(
+        f"Dialogue: 1,{seconds_to_ass_time(0)},{seconds_to_ass_time(current)},Header,,0,0,0,,{header_text}"
+    )
+
     with open(out_ass, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
     print("English ASS captions written:", out_ass)
@@ -520,7 +637,11 @@ def render_scene(idx, scene, work_dir):
     asyncio.run(tts_scene(scene["narration"], audio_path))
     dur = max(audio_duration(audio_path), 2.0)
 
-    visual_type, visual_path = fetch_visual(scene, idx, work_dir)
+    clip_path = os.path.join(work_dir, f"clip_{idx}.mp4")
+    video_url = fetch_coverr_video(scene.get("visual_query", "office"))
+    if not download_file(video_url, clip_path, min_bytes=50000):
+        raise RuntimeError(f"Coverr clip download failed for scene {idx+1}: {video_url}")
+
     out_scene = os.path.join(work_dir, f"scene_{idx}.mp4")
 
     scale_crop = (
@@ -529,54 +650,30 @@ def render_scene(idx, scene, work_dir):
         f"eq=brightness=-0.05:saturation=1.0"
     )
 
-    if visual_type == "video":
-        cmd = [
-            "ffmpeg", "-y",
-            "-stream_loop", "-1", "-i", visual_path,
-            "-i", audio_path,
-            "-filter_complex", f"[0:v]{scale_crop}[v]",
-            "-map", "[v]", "-map", "1:a",
-            "-t", f"{dur:.2f}",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
-            "-shortest", out_scene
-        ]
-    else:
-        frames = max(int(dur * TARGET_FPS), 30)
-        zoom_filter = (
-            f"scale={WIDTH*2}:{HEIGHT*2}:force_original_aspect_ratio=increase,"
-            f"crop={WIDTH*2}:{HEIGHT*2},"
-            f"zoompan=z='min(zoom+0.0008,1.18)':"
-            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-            f"d={frames}:s={WIDTH}x{HEIGHT}:fps={TARGET_FPS},"
-            f"eq=brightness=-0.04:saturation=1.05"
-        )
-        cmd = [
-            "ffmpeg", "-y",
-            "-i", visual_path,
-            "-i", audio_path,
-            "-filter_complex", f"[0:v]{zoom_filter}[v]",
-            "-map", "[v]", "-map", "1:a",
-            "-t", f"{dur:.2f}",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
-            "-shortest", out_scene
-        ]
-
+    cmd = [
+        "ffmpeg", "-y",
+        "-stream_loop", "-1", "-i", clip_path,
+        "-i", audio_path,
+        "-filter_complex", f"[0:v]{scale_crop}[v]",
+        "-map", "[v]", "-map", "1:a",
+        "-t", f"{dur:.2f}",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+        "-shortest", out_scene
+    ]
     run_ffmpeg(cmd)
     return out_scene
 
 
-def concat_and_burn_subtitles(scene_files, scenes, out_file, work_dir):
+def concat_and_burn_subtitles(scene_files, scenes, out_file, work_dir, series_title, part_no, total_parts):
     list_file = os.path.join(work_dir, "concat.txt")
     with open(list_file, "w") as f:
         for sf in scene_files:
             f.write(f"file '{os.path.abspath(sf)}'\n")
 
     ass_file = os.path.join(work_dir, "captions.ass")
-    write_ass_file(scenes, work_dir, ass_file)
+    write_ass_file(scenes, work_dir, ass_file, series_title, part_no, total_parts)
 
     run_ffmpeg([
         "ffmpeg", "-y",
@@ -592,15 +689,12 @@ def concat_and_burn_subtitles(scene_files, scenes, out_file, work_dir):
     print("Subtitled universal MP4 ready:", out_file)
 
 
-def make_thumbnail(meta, out_jpg):
+def make_thumbnail(text, out_jpg, top_label="BLUEPRINT BOT"):
     w, h = (1280, 720)
     img = Image.new("RGB", (w, h), (10, 20, 35))
     draw = ImageDraw.Draw(img)
 
-    title_text = sanitize_english_caption(
-        meta.get("thumbnail_text", ""),
-        "COMMERCIAL FITOUT INSIGHTS"
-    ).upper()
+    title_text = sanitize_english_caption(text, "COMMERCIAL FITOUT INSIGHTS").upper()
     font = get_english_font(72)
     lines = textwrap.wrap(title_text, width=20)[:3]
     y = 190
@@ -609,11 +703,11 @@ def make_thumbnail(meta, out_jpg):
         y += 100
 
     small = get_english_font(36)
-    draw.text((70, 620), "BLUEPRINT BOT", font=small, fill=(120, 190, 255))
+    draw.text((70, 620), top_label, font=small, fill=(120, 190, 255))
     img.save(out_jpg, quality=90)
 
 
-def upload_youtube(video_path, meta, thumbnail_path=None):
+def upload_youtube(video_path, title, description, tags, thumbnail_path, is_short=False):
     creds = Credentials(
         token=None,
         refresh_token=REFRESH_TOKEN,
@@ -624,20 +718,18 @@ def upload_youtube(video_path, meta, thumbnail_path=None):
     )
     youtube = build("youtube", "v3", credentials=creds)
 
-    title = meta["title"]
-    description = meta.get("description", "")
-    if "coverr" not in description.lower():
-        description += "\n\nVisuals: Coverr / Free image APIs."
-    if FORMAT == "short":
+    title = title.strip()
+    if is_short:
         if "#shorts" not in title.lower():
             title = f"{title[:80]} #Shorts"
-        description += "\n#Shorts"
+        if "#Shorts" not in description:
+            description += "\n#Shorts"
 
     body = {
         "snippet": {
             "title": title[:100],
             "description": description[:4900],
-            "tags": meta.get("tags", [])[:15],
+            "tags": tags[:15],
             "categoryId": "27"
         },
         "status": {
@@ -670,36 +762,205 @@ def upload_youtube(video_path, meta, thumbnail_path=None):
     return video_id
 
 
+def compile_long_video(parts, out_long_path):
+    list_file = os.path.join("work", "long_concat.txt")
+    with open(list_file, "w") as f:
+        for p in parts:
+            f.write(f"file '{os.path.abspath(p['file'])}'\n")
+
+    temp_vertical = os.path.join("work", "temp_vertical_long.mp4")
+    run_ffmpeg([
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+        "-i", list_file, "-c", "copy", temp_vertical
+    ])
+
+    filter_complex = (
+        "[0:v]split=2[bg][fg];"
+        "[bg]scale=1920:1080:force_original_aspect_ratio=increase,"
+        "crop=1920:1080,boxblur=25:5[bg2];"
+        "[fg]scale=-1:1080[fg2];"
+        "[bg2][fg2]overlay=(W-w)/2:(H-h)/2[v]"
+    )
+    run_ffmpeg([
+        "ffmpeg", "-y",
+        "-i", temp_vertical,
+        "-filter_complex", filter_complex,
+        "-map", "[v]", "-map", "0:a",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+        "-movflags", "+faststart",
+        out_long_path
+    ])
+    print("Long compilation ready:", out_long_path)
+
+
+def normalize_plan(plan, total_parts):
+    plan = [str(x).strip() for x in (plan or []) if str(x).strip()]
+    plan = plan[:total_parts]
+    while len(plan) < total_parts:
+        plan.append(f"Part {len(plan)+1} continuation with practical fitout details")
+    return plan
+
+
 def main():
     os.makedirs("work", exist_ok=True)
-    topic = pick_topic()
-    print(f"FORMAT={FORMAT} | DRY_RUN={DRY_RUN} | TOPIC={topic}")
+    os.makedirs(SERIES_DIR, exist_ok=True)
 
-    meta = call_gemini(topic)
+    state = load_state()
+
+    if RESET_SERIES:
+        print("RESET_SERIES=true -> clearing active series.")
+        state["active_series"] = None
+        clean_series_files()
+
+    active = state.get("active_series")
+    if active is None:
+        topic = pick_topic()
+        min_parts = int(CONFIG.get("min_series_parts", 3))
+        max_parts = int(CONFIG.get("max_series_parts", 8))
+        forced_parts = TOTAL_PARTS_INPUT if TOTAL_PARTS_INPUT > 0 else 0
+
+        print(f"Starting NEW series | topic={topic} | forced_parts={forced_parts} | min={min_parts} max={max_parts}")
+        prompt = build_series_plan_prompt(topic, min_parts, max_parts, forced_parts)
+        data = call_gemini_prompt(prompt)
+
+        plan = data.get("series_plan") or []
+        if forced_parts > 0:
+            total_parts = forced_parts
+        else:
+            ai_parts = int(data.get("total_parts") or len(plan) or min_parts)
+            total_parts = max(min_parts, min(max_parts, ai_parts))
+
+        plan = normalize_plan(plan, total_parts)
+        part_no = 1
+
+        active = {
+            "topic": topic,
+            "series_title": data["series_title"],
+            "total_parts": total_parts,
+            "current_part": 1,
+            "plan": plan,
+            "parts": []
+        }
+        state["active_series"] = active
+    else:
+        part_no = int(active["current_part"])
+        total_parts = int(active["total_parts"])
+        topic = active["topic"]
+        print(f"Continuing series | topic={topic} | part={part_no}/{total_parts}")
+
+        prompt = build_next_part_prompt(
+            topic,
+            active["series_title"],
+            active["plan"],
+            active["parts"],
+            part_no,
+            total_parts
+        )
+        data = call_gemini_prompt(prompt)
+        data["series_title"] = active["series_title"]
+        data["series_plan"] = active["plan"]
+
     with open("work/meta.json", "w", encoding="utf-8") as f:
-        json.dump(meta, f, ensure_ascii=False, indent=2)
+        json.dump(data, f, ensure_ascii=False, indent=2)
 
     scene_files = []
-    for i, scene in enumerate(meta["scenes"]):
-        print(f"Rendering scene {i + 1}/{len(meta['scenes'])}...")
+    for i, scene in enumerate(data["scenes"]):
+        print(f"Rendering scene {i + 1}/{len(data['scenes'])}...")
         sf = render_scene(i, scene, "work")
         scene_files.append(sf)
 
-    final_name = "short_output.mp4" if FORMAT == "short" else "long_output.mp4"
-    final_path = os.path.join("work", final_name)
-    concat_and_burn_subtitles(scene_files, meta["scenes"], final_path, "work")
+    short_out = os.path.join("work", "short_output.mp4")
+    concat_and_burn_subtitles(
+        scene_files,
+        data["scenes"],
+        short_out,
+        "work",
+        active["series_title"],
+        part_no,
+        total_parts
+    )
+    print("Part Short ready:", short_out, os.path.getsize(short_out), "bytes")
+
+    part_file = os.path.join(SERIES_DIR, f"part_{part_no:02d}.mp4")
+    shutil.copy(short_out, part_file)
 
     thumb_path = os.path.join("work", "thumbnail.jpg")
-    make_thumbnail(meta, thumb_path)
+    make_thumbnail(
+        f"PART {part_no}/{total_parts}: {data['part_title']}",
+        thumb_path,
+        top_label=f"BLUEPRINT BOT • SERIES PART {part_no}/{total_parts}"
+    )
 
-    print("Final video ready:", final_path, os.path.getsize(final_path), "bytes")
+    uploaded_id = None
+    if not DRY_RUN:
+        short_title = f"Part {part_no}/{total_parts}: {data['part_title']}"
+        short_desc = data.get("description", "")
+        short_desc += f"\n\nSeries: {active['series_title']}"
+        short_desc += "\n\nStock footage provided by Coverr."
+        uploaded_id = upload_youtube(
+            short_out,
+            short_title,
+            short_desc,
+            data.get("tags", []),
+            thumb_path,
+            is_short=True
+        )
+    else:
+        print("DRY_RUN=true -> skipping Short upload.")
 
-    if DRY_RUN:
-        print("DRY_RUN=true -> skipping YouTube upload. Download artifact to inspect.")
-        return
+    active["parts"].append({
+        "part": part_no,
+        "title": data["part_title"],
+        "summary": data.get("part_summary", ""),
+        "file": part_file,
+        "video_id": uploaded_id
+    })
+    active["current_part"] = part_no + 1
 
-    vid = upload_youtube(final_path, meta, thumb_path)
-    print("DONE. Video ID:", vid)
+    series_finished = active["current_part"] > total_parts
+    if series_finished:
+        print("🎉 Series complete! Compiling long-form video...")
+        long_out = os.path.join("work", "long_compilation.mp4")
+        compile_long_video(active["parts"], long_out)
+
+        long_thumb = os.path.join("work", "long_thumbnail.jpg")
+        make_thumbnail(
+            active["series_title"],
+            long_thumb,
+            top_label="BLUEPRINT BOT • FULL GUIDE"
+        )
+
+        if not DRY_RUN:
+            parts_list = "\n".join(
+                f"Part {p['part']}: {p['title']}" for p in active["parts"]
+            )
+            long_title = f"{active['series_title']} — Complete Guide"
+            long_desc = (
+                f"Full compilation of our {total_parts}-part series on: {active['topic']}\n\n"
+                f"{parts_list}\n\n"
+                "Stock footage provided by Coverr.\n"
+                "#CommercialFitout #Construction #BlueprintBOT"
+            )
+            upload_youtube(
+                long_out,
+                long_title,
+                long_desc,
+                ["commercial fitout", "construction", "office interior", "MEP", "BOQ"],
+                long_thumb,
+                is_short=False
+            )
+        else:
+            print("DRY_RUN=true -> skipping Long video upload.")
+
+        state["active_series"] = None
+        clean_series_files()
+    else:
+        state["active_series"] = active
+
+    save_state(state)
+    print("State saved. Series finished:", series_finished)
 
 
 if __name__ == "__main__":
