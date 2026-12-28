@@ -1,7 +1,7 @@
 {
   "channel_name": "Blueprint BOT",
   "niche": "Construction and Commercial Fitouts (office, retail, clinic, restaurant)",
-  "language": "Narration/voiceover in Hinglish (Devanagari Hindi + English technical words). On-screen subtitles MUST be 100% pure English only.",
+  "language": "Narration in natural Hinglish (Devanagari Hindi + English technical terms). On-screen subtitles MUST be 100% pure English only.",
   "gemini_model": "gemini-3.5-flash-lite",
   "gemini_models": [
     "gemini-3.5-flash-lite",
@@ -16,23 +16,29 @@
   "tts_voice": "hi-IN-MadhurNeural",
   "tts_rate": "+5%",
   "privacy_status": "public",
+  "min_series_parts": 3,
+  "max_series_parts": 8,
   "default_topics": [
-    "Commercial office fitout mein 3 sabse mehnge mistakes",
-    "1000 sq ft office fitout ka real cost breakdown",
-    "False ceiling aur MEP coordination ka secret",
-    "Glass partition vs drywall: commercial fitout mein kaunsa choose karein?",
     "Fire NOC aur commercial fitout compliance checklist",
+    "Commercial office fitout ka complete cost breakdown",
+    "False ceiling aur MEP coordination ka complete guide",
+    "Glass partition vs drywall: commercial fitout comparison",
     "Retail store fitout timeline: 30 din ka practical plan",
-    "Clinic fitout mein flooring aur hygiene compliance rules",
-    "Restaurant commercial kitchen fitout ke 5 must-have points",
-    "BOQ mein contractor kin cheezon mein hidden cost chhupata hai?",
-    "HVAC ducting aur ceiling height ka fitout optimization"
+    "Clinic fitout compliance aur hygiene rules",
+    "Restaurant commercial kitchen fitout must-have checklist",
+    "BOQ hidden costs aur contractor negotiation tips",
+    "HVAC ducting aur ceiling height fitout optimization"
   ],
-  "coverr_fallback_queries": [
-    "construction site",
-    "modern office interior",
-    "architecture building",
-    "industrial interior",
-    "commercial ceiling"
+  "coverr_keyword_pool": [
+    "office",
+    "construction",
+    "building",
+    "interior",
+    "architecture",
+    "ceiling",
+    "lighting",
+    "blueprint",
+    "meeting room",
+    "commercial"
   ]
 }
