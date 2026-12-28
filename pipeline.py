@@ -18,12 +18,12 @@ from googleapiclient.http import MediaFileUpload
 CONFIG = json.load(open("config.json", encoding="utf-8"))
 
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
-PIXABAY_KEY = os.environ["PIXABAY_API_KEY"]
+COVERR_KEY = os.environ["COVERR_API_KEY"]
 CLIENT_ID = os.environ["YOUTUBE_CLIENT_ID"]
 CLIENT_SECRET = os.environ["YOUTUBE_CLIENT_SECRET"]
 REFRESH_TOKEN = os.environ["YOUTUBE_REFRESH_TOKEN"]
 
-FORMAT = os.environ.get("FORMAT", "short").lower()  # short or long
+FORMAT = os.environ.get("FORMAT", "short").lower()
 DRY_RUN = os.environ.get("DRY_RUN", "true").lower() == "true"
 TOPIC = os.environ.get("TOPIC", "").strip()
 
@@ -43,8 +43,7 @@ def run_ffmpeg(cmd):
 def pick_topic():
     if TOPIC and TOPIC.lower() not in ("none", "null"):
         return TOPIC
-    topics = CONFIG["default_topics"]
-    return random.choice(topics)
+    return random.choice(CONFIG["default_topics"])
 
 
 def build_prompt(topic):
@@ -78,7 +77,7 @@ Topic: {topic}
 Return ONLY valid JSON (no markdown fences) in this exact format:
 {{
   "title": "Catchy Hinglish title (max 90 chars)",
-  "description": "SEO description in Hinglish with hashtags and disclaimer that visuals are stock/AI assisted",
+  "description": "SEO description in Hinglish with hashtags and credit line 'Stock footage provided by Coverr'",
   "tags": ["tag1", "tag2", "tag3", "tag4", "tag5", "tag6", "tag7", "tag8"],
   "scenes": [
     {{
@@ -97,11 +96,7 @@ def extract_text_from_gemini_response(data):
     parts = candidates[0].get("content", {}).get("parts", [])
     if not parts:
         raise RuntimeError("No content parts returned from Gemini")
-    texts = []
-    for p in parts:
-        if "text" in p:
-            texts.append(p["text"])
-    return "".join(texts).strip()
+    return "".join(p["text"] for p in parts if "text" in p).strip()
 
 
 def parse_json_script(text):
@@ -118,13 +113,8 @@ def parse_json_script(text):
 
 
 def get_model_list():
-    models = []
-    if CONFIG.get("gemini_model"):
-        models.append(CONFIG["gemini_model"])
-    for m in CONFIG.get("gemini_models", []):
-        if m not in models:
-            models.append(m)
-    return models
+    models = [CONFIG["gemini_model"]] + CONFIG.get("gemini_models", [])
+    return list(dict.fromkeys(models))
 
 
 def call_gemini(topic):
@@ -166,49 +156,41 @@ def call_gemini(topic):
         },
     }
 
-    for model_idx, model_name in enumerate(models, start=1):
+    for model_name in models:
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model_name}:generateContent?key={GEMINI_KEY}"
         )
-        print(f"\n=== Trying model {model_idx}/{len(models)}: {model_name} ===")
-
+        print(f"\n=== Trying model: {model_name} ===")
         for attempt in range(1, max_retries + 1):
             try:
                 r = requests.post(url, json=payload, timeout=90)
-
                 if r.status_code == 200:
                     text = extract_text_from_gemini_response(r.json())
                     data = parse_json_script(text)
-                    print(f"Success with model: {model_name} (attempt {attempt})")
+                    print(f"Success with {model_name} (attempt {attempt})")
                     return data
-
                 elif r.status_code in (429, 500, 502, 503, 504):
                     wait = (2 ** attempt) + random.uniform(0.5, 1.5)
-                    print(f"{model_name} busy ({r.status_code}), attempt {attempt}/{max_retries}, waiting {wait:.1f}s...")
+                    print(f"{model_name} busy ({r.status_code}), waiting {wait:.1f}s...")
                     time.sleep(wait)
-
                 elif r.status_code == 404:
-                    print(f"Model {model_name} not available (404). Moving to next model...")
+                    print(f"{model_name} not available (404).")
                     break
-
                 else:
-                    print(f"{model_name} error {r.status_code}: {r.text[:300]}")
+                    print(f"{model_name} error {r.status_code}: {r.text[:200]}")
                     break
-
             except Exception as e:
-                wait = (2 ** attempt)
-                print(f"{model_name} attempt {attempt} exception: {e}. Waiting {wait}s...")
+                wait = 2 ** attempt
+                print(f"{model_name} exception: {e}. Waiting {wait}s...")
                 time.sleep(wait)
 
-        print(f"Switching away from {model_name} to next model...")
-
-    raise RuntimeError("All Gemini models failed after retries. Please try again later.")
+    raise RuntimeError("All Gemini models failed.")
 
 
 async def tts_scene(text, out_mp3):
     last_err = None
-    for attempt in range(1, 6):  # 5 attempts
+    for attempt in range(1, 6):
         try:
             comm = edge_tts.Communicate(
                 text,
@@ -217,14 +199,14 @@ async def tts_scene(text, out_mp3):
             )
             await comm.save(out_mp3)
             if os.path.getsize(out_mp3) > 1000:
-                print(f"TTS ok: {CONFIG['tts_voice']} attempt={attempt}")
+                print(f"TTS ok (attempt {attempt})")
                 return
         except Exception as e:
             last_err = e
             wait = 2 ** attempt
-            print(f"TTS fail attempt={attempt}: {e}. Waiting {wait}s...")
+            print(f"TTS fail attempt {attempt}: {e}. Waiting {wait}s...")
             await asyncio.sleep(wait)
-    raise RuntimeError(f"TTS failed after all retries: {last_err}")
+    raise RuntimeError(f"TTS failed after retries: {last_err}")
 
 
 def audio_duration(path):
@@ -237,42 +219,81 @@ def audio_duration(path):
     return float(out)
 
 
-def fetch_pixabay_video(query):
-    queries = [query] + CONFIG["pixabay_fallback_queries"]
+def extract_coverr_url(hit):
+    urls = hit.get("urls") or {}
+    if isinstance(urls, dict):
+        for k in ("mp4_download", "mp4", "mp4_preview", "video"):
+            if urls.get(k):
+                return urls[k]
+    for k in ("download_url", "video_url", "url"):
+        if hit.get(k):
+            return hit[k]
+    return None
+
+
+def fetch_stock_video(query):
+    queries = [query] + CONFIG.get("coverr_fallback_queries", [])
+    headers_list = [
+        {"Authorization": f"Bearer {COVERR_KEY}", "User-Agent": "Mozilla/5.0"},
+        {"x-api-key": COVERR_KEY, "User-Agent": "Mozilla/5.0"},
+    ]
+
     for q in queries:
+        # 1) Coverr API try
+        for headers in headers_list:
+            try:
+                r = requests.get(
+                    "https://api.coverr.co/videos",
+                    headers=headers,
+                    params={"query": q, "page_size": 10},
+                    timeout=30
+                )
+                if r.status_code == 200:
+                    hits = r.json().get("hits", [])
+                    random.shuffle(hits)
+                    if FORMAT == "short":
+                        preferred = [h for h in hits if h.get("is_vertical")]
+                        ordered = preferred + hits
+                    else:
+                        preferred = [h for h in hits if not h.get("is_vertical")]
+                        ordered = preferred + hits
+                    for hit in ordered:
+                        link = extract_coverr_url(hit)
+                        if link:
+                            print(f"Coverr clip found for '{q}'")
+                            return link
+                elif r.status_code in (401, 403):
+                    continue
+                elif r.status_code == 429:
+                    print("Coverr rate limit, waiting 5s...")
+                    time.sleep(5)
+                else:
+                    print(f"Coverr error {r.status_code}")
+            except Exception as e:
+                print("Coverr fetch failed:", e)
+
+        # 2) Mixkit fallback (bina key)
         try:
-            url = "https://pixabay.com/api/videos/"
-            params = {
-                "key": PIXABAY_KEY,
-                "q": q,
-                "video_type": "all",
-                "per_page": 5,
-                "safesearch": "true",
-            }
-            r = requests.get(url, params=params, timeout=30)
-            if r.status_code == 429:
-                print("Pixabay rate limit (429), waiting 5s...")
-                time.sleep(5)
-                continue
-            if r.status_code != 200:
-                continue
-            hits = r.json().get("hits", [])
-            random.shuffle(hits)
-            for hit in hits:
-                vids = hit.get("videos", {})
-                for size in ("large", "medium", "small"):
-                    v = vids.get(size, {})
-                    link = v.get("url")
-                    if link:
-                        return link
+            slug = q.replace(" ", "-")
+            r = requests.get(
+                f"https://mixkit.co/free-stock-video/{slug}/",
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=30
+            )
+            if r.status_code == 200:
+                links = re.findall(r'https://assets\.mixkit\.co/videos/[^"\']+\.mp4', r.text)
+                if links:
+                    print(f"Mixkit fallback clip found for '{q}'")
+                    return random.choice(links)
         except Exception as e:
-            print("Pixabay fetch failed:", e)
+            print("Mixkit fallback failed:", e)
+
     return None
 
 
 def download_file(url, out_path):
     try:
-        r = requests.get(url, timeout=60, stream=True)
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=60, stream=True)
         r.raise_for_status()
         with open(out_path, "wb") as f:
             for chunk in r.iter_content(1024 * 64):
@@ -302,39 +323,6 @@ def find_devanagari_font(size):
     return ImageFont.load_default()
 
 
-def make_caption_png(text, out_png, is_short=True):
-    w, h = WIDTH, HEIGHT
-    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-
-    font_size = 58
-    font = find_devanagari_font(font_size)
-
-    max_chars = 24 if is_short else 50
-    lines = textwrap.wrap(text, width=max_chars)[:4]
-    line_h = int(font_size * 1.35)
-    total_h = line_h * len(lines) + 50
-
-    box_top = h - total_h - (260 if is_short else 120)
-    box_left = 50
-    box_right = w - 50
-    draw.rounded_rectangle(
-        [box_left, box_top, box_right, box_top + total_h],
-        radius=24,
-        fill=(0, 0, 0, 180)
-    )
-
-    y = box_top + 25
-    for line in lines:
-        bbox = draw.textbbox((0, 0), line, font=font)
-        tw = bbox[2] - bbox[0]
-        x = (w - tw) // 2
-        draw.text((x, y), line, font=font, fill=(255, 255, 255, 255))
-        y += line_h
-
-    img.save(out_png)
-
-
 def make_fallback_bg(out_png, query):
     img = Image.new("RGB", (WIDTH, HEIGHT), (12, 22, 38))
     draw = ImageDraw.Draw(img)
@@ -343,9 +331,57 @@ def make_fallback_bg(out_png, query):
         draw.line([(x, 0), (x, HEIGHT)], fill=(24, 44, 70), width=1)
     for y in range(0, HEIGHT, step):
         draw.line([(0, y), (WIDTH, y)], fill=(24, 44, 70), width=1)
-    font = find_devanagari_font(52)
+    font = find_devanagari_font(48)
     draw.text((70, HEIGHT // 2 - 40), f"Blueprint BOT\n{query}", font=font, fill=(140, 190, 255))
     img.save(out_png)
+
+
+def seconds_to_ass_time(seconds):
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = seconds % 60
+    return f"{h}:{m:02d}:{s:05.2f}"
+
+
+def write_ass_file(scenes, work_dir, out_ass):
+    font_size = 58 if FORMAT == "short" else 52
+    margin_v = 260 if FORMAT == "short" else 120
+    max_chars = 22 if FORMAT == "short" else 46
+
+    lines = [
+        "[Script Info]",
+        "Title: Blueprint BOT Captions",
+        "ScriptType: v4.00+",
+        f"PlayResX: {WIDTH}",
+        f"PlayResY: {HEIGHT}",
+        "WrapStyle: 0",
+        "ScaledBorderAndShadow: yes",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: Default,Noto Sans Devanagari,{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,40,40,{margin_v},1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
+    ]
+
+    current = 0.0
+    for idx, scene in enumerate(scenes):
+        audio_path = os.path.join(work_dir, f"audio_{idx}.mp3")
+        dur = max(audio_duration(audio_path), 2.0)
+        start = seconds_to_ass_time(current)
+        end = seconds_to_ass_time(current + dur)
+
+        text = scene["narration"].replace("\n", " ").strip()
+        wrapped_lines = textwrap.wrap(text, width=max_chars)[:4]
+        ass_text = "\\N".join(wrapped_lines)
+
+        lines.append(f"Dialogue: 0,{start},{end},Default,,0,0,0,,{ass_text}")
+        current += dur
+
+    with open(out_ass, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    print("ASS captions written:", out_ass)
 
 
 def render_scene(idx, scene, work_dir):
@@ -354,19 +390,15 @@ def render_scene(idx, scene, work_dir):
     dur = max(audio_duration(audio_path), 2.0)
 
     clip_path = os.path.join(work_dir, f"clip_{idx}.mp4")
-    video_url = fetch_pixabay_video(scene.get("visual_query", "construction"))
+    video_url = fetch_stock_video(scene.get("visual_query", "construction"))
     has_clip = False
     if video_url:
         has_clip = download_file(video_url, clip_path)
-
-    caption_png = os.path.join(work_dir, f"caption_{idx}.png")
-    make_caption_png(scene["narration"], caption_png, is_short=(FORMAT == "short"))
 
     fallback_png = os.path.join(work_dir, f"fallback_{idx}.png")
     make_fallback_bg(fallback_png, scene.get("visual_query", "construction"))
 
     out_scene = os.path.join(work_dir, f"scene_{idx}.mp4")
-
     scale_crop = (
         f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
         f"crop={WIDTH}:{HEIGHT},fps={TARGET_FPS},"
@@ -378,9 +410,7 @@ def render_scene(idx, scene, work_dir):
             "ffmpeg", "-y",
             "-stream_loop", "-1", "-i", clip_path,
             "-i", audio_path,
-            "-i", caption_png,
-            "-filter_complex",
-            f"[0:v]{scale_crop}[bg];[bg][2:v]overlay=0:0[v]",
+            "-filter_complex", f"[0:v]{scale_crop}[v]",
             "-map", "[v]", "-map", "1:a",
             "-t", f"{dur:.2f}",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
@@ -392,27 +422,41 @@ def render_scene(idx, scene, work_dir):
             "ffmpeg", "-y",
             "-loop", "1", "-i", fallback_png,
             "-i", audio_path,
-            "-i", caption_png,
-            "-filter_complex",
-            f"[0:v]{scale_crop}[bg];[bg][2:v]overlay=0:0[v]",
+            "-filter_complex", f"[0:v]{scale_crop}[v]",
             "-map", "[v]", "-map", "1:a",
             "-t", f"{dur:.2f}",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
             "-c:a", "aac", "-b:a", "128k",
             "-shortest", out_scene
         ]
+
     run_ffmpeg(cmd)
     return out_scene
 
 
-def concat_scenes(scene_files, out_file, work_dir):
+def concat_and_burn_subtitles(scene_files, scenes, out_file, work_dir):
     list_file = os.path.join(work_dir, "concat.txt")
     with open(list_file, "w") as f:
         for sf in scene_files:
             f.write(f"file '{os.path.abspath(sf)}'\n")
+
+    temp_video = os.path.join(work_dir, "temp_video.mp4")
     run_ffmpeg([
         "ffmpeg", "-y", "-f", "concat", "-safe", "0",
-        "-i", list_file, "-c", "copy", out_file
+        "-i", list_file, "-c", "copy", temp_video
+    ])
+
+    ass_file = os.path.join(work_dir, "captions.ass")
+    write_ass_file(scenes, work_dir, ass_file)
+
+    # libass subtitles burn
+    run_ffmpeg([
+        "ffmpeg", "-y",
+        "-i", temp_video,
+        "-vf", f"ass={ass_file}",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:a", "copy",
+        out_file
     ])
 
 
@@ -420,12 +464,12 @@ def make_thumbnail(title, out_jpg):
     w, h = (1280, 720)
     img = Image.new("RGB", (w, h), (10, 20, 35))
     draw = ImageDraw.Draw(img)
-    font = find_devanagari_font(64)
+    font = find_devanagari_font(60)
     lines = textwrap.wrap(title, width=28)[:3]
     y = 180
     for line in lines:
         draw.text((70, y), line, font=font, fill=(255, 255, 255))
-        y += 95
+        y += 90
     small = find_devanagari_font(36)
     draw.text((70, 620), "BLUEPRINT BOT • Commercial Fitout Insights", font=small, fill=(120, 190, 255))
     img.save(out_jpg, quality=90)
@@ -444,8 +488,10 @@ def upload_youtube(video_path, meta, thumbnail_path=None):
 
     title = meta["title"]
     description = meta.get("description", "")
+    if "coverr" not in description.lower():
+        description += "\n\nStock footage provided by Coverr & Mixkit."
     if FORMAT == "short":
-        if "#Shorts" not in title and "#shorts" not in title.lower():
+        if "#shorts" not in title.lower():
             title = f"{title[:80]} #Shorts"
         description += "\n#Shorts"
 
@@ -482,6 +528,7 @@ def upload_youtube(video_path, meta, thumbnail_path=None):
             print("Thumbnail set.")
         except Exception as e:
             print("Thumbnail warning:", e)
+
     return video_id
 
 
@@ -502,7 +549,7 @@ def main():
 
     final_name = "short_output.mp4" if FORMAT == "short" else "long_output.mp4"
     final_path = os.path.join("work", final_name)
-    concat_scenes(scene_files, final_path, "work")
+    concat_and_burn_subtitles(scene_files, meta["scenes"], final_path, "work")
 
     thumb_path = os.path.join("work", "thumbnail.jpg")
     make_thumbnail(meta["title"], thumb_path)
