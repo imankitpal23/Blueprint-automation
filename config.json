@@ -1,7 +1,7 @@
 {
   "channel_name": "Blueprint BOT",
   "niche": "Construction and Commercial Fitouts (office, retail, clinic, restaurant)",
-  "language": "Narration in natural Hinglish (Hindi in Devanagari script + English technical words). On-screen captions and thumbnail text MUST be in pure English only.",
+  "language": "Narration/voiceover in Hinglish (Devanagari Hindi + English technical words). On-screen subtitles MUST be 100% pure English only.",
   "gemini_model": "gemini-3.5-flash-lite",
   "gemini_models": [
     "gemini-3.5-flash-lite",
