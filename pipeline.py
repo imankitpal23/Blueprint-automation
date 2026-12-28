@@ -7,6 +7,7 @@ import re
 import subprocess
 import textwrap
 import time
+import urllib.parse
 
 import edge_tts
 import requests
@@ -18,7 +19,7 @@ from googleapiclient.http import MediaFileUpload
 CONFIG = json.load(open("config.json", encoding="utf-8"))
 
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
-COVERR_KEY = os.environ["COVERR_API_KEY"]
+COVERR_KEY = os.environ.get("COVERR_API_KEY", "")
 CLIENT_ID = os.environ["YOUTUBE_CLIENT_ID"]
 CLIENT_SECRET = os.environ["YOUTUBE_CLIENT_SECRET"]
 REFRESH_TOKEN = os.environ["YOUTUBE_REFRESH_TOKEN"]
@@ -67,22 +68,30 @@ def build_prompt(topic):
 You are a YouTube scriptwriter for a channel called "{CONFIG['channel_name']}".
 Niche: {CONFIG['niche']}.
 Language rule: {CONFIG['language']}.
-Write natural spoken Hinglish, energetic and practical, suitable for Indian contractors, architects, business owners and fitout clients.
-Avoid generic filler. Give specific numbers, checklists and practical examples (use realistic Indian market context).
+Write natural spoken Hinglish for narration (Hindi in Devanagari script + English technical terms), suitable for Indian contractors, architects, business owners and fitout clients.
+Avoid generic filler. Give specific numbers, checklists and practical examples (realistic Indian market context).
 
 Topic: {topic}
 
 {structure}
 
-Return ONLY valid JSON (no markdown fences) in this exact format:
+IMPORTANT:
+- "narration" = Hinglish (Devanagari Hindi + English technical words) for TTS voice.
+- "caption" = PURE ENGLISH ONLY, 4 to 8 words, punchy subtitle text. NO Hindi words, NO Roman Hindi (do not use words like kaise, karein, mein, aur, ke). Examples: "3 costly office fitout mistakes", "False ceiling vs MEP conflict".
+- "thumbnail_text" = PURE ENGLISH ONLY, 2 to 5 words, catchy.
+- "visual_query" = short English stock search query (2-4 words) describing concrete visual scene (e.g., "modern office ceiling", "glass partition construction", "HVAC duct installation").
+
+Return ONLY valid JSON in this exact format:
 {{
   "title": "Catchy Hinglish title (max 90 chars)",
-  "description": "SEO description in Hinglish with hashtags and credit line 'Stock footage provided by Coverr'",
+  "thumbnail_text": "Pure English thumbnail text (2-5 words)",
+  "description": "SEO description in Hinglish with hashtags and credit line 'Stock footage provided by Coverr / Free image APIs'",
   "tags": ["tag1", "tag2", "tag3", "tag4", "tag5", "tag6", "tag7", "tag8"],
   "scenes": [
     {{
       "narration": "Spoken Hinglish line in Devanagari Hindi + English technical words",
-      "visual_query": "short English stock video search query (2-3 words)"
+      "caption": "Pure English subtitle text (4-8 words)",
+      "visual_query": "short English visual search query (2-4 words)"
     }}
   ]
 }}
@@ -128,6 +137,7 @@ def call_gemini(topic):
         "type": "object",
         "properties": {
             "title": {"type": "string"},
+            "thumbnail_text": {"type": "string"},
             "description": {"type": "string"},
             "tags": {"type": "array", "items": {"type": "string"}},
             "scenes": {
@@ -136,13 +146,14 @@ def call_gemini(topic):
                     "type": "object",
                     "properties": {
                         "narration": {"type": "string"},
+                        "caption": {"type": "string"},
                         "visual_query": {"type": "string"}
                     },
-                    "required": ["narration", "visual_query"]
+                    "required": ["narration", "caption", "visual_query"]
                 }
             }
         },
-        "required": ["title", "description", "tags", "scenes"]
+        "required": ["title", "thumbnail_text", "description", "tags", "scenes"]
     }
 
     payload = {
@@ -219,6 +230,51 @@ def audio_duration(path):
     return float(out)
 
 
+def english_font_path():
+    patterns = [
+        "/usr/share/fonts/**/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/**/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/**/NotoSans-Bold.ttf",
+        "/usr/share/fonts/**/DejaVuSans.ttf",
+    ]
+    for p in patterns:
+        found = glob.glob(p, recursive=True)
+        if found:
+            return found[0]
+    return None
+
+
+def get_english_font(size):
+    path = english_font_path()
+    if path:
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:
+            pass
+    return ImageFont.load_default()
+
+
+def download_file(url, out_path, min_bytes=10000):
+    try:
+        r = requests.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+            timeout=90,
+            stream=True
+        )
+        r.raise_for_status()
+        with open(out_path, "wb") as f:
+            for chunk in r.iter_content(1024 * 64):
+                if chunk:
+                    f.write(chunk)
+        size = os.path.getsize(out_path)
+        print(f"Downloaded {out_path}: {size} bytes")
+        return size > min_bytes
+    except Exception as e:
+        print("Download failed:", e)
+        return False
+
+
 def extract_coverr_url(hit):
     urls = hit.get("urls") or {}
     if isinstance(urls, dict):
@@ -231,15 +287,16 @@ def extract_coverr_url(hit):
     return None
 
 
-def fetch_stock_video(query):
+def fetch_coverr_video(query):
+    if not COVERR_KEY:
+        print("Coverr key missing, skipping Coverr.")
+        return None
     queries = [query] + CONFIG.get("coverr_fallback_queries", [])
     headers_list = [
         {"Authorization": f"Bearer {COVERR_KEY}", "User-Agent": "Mozilla/5.0"},
         {"x-api-key": COVERR_KEY, "User-Agent": "Mozilla/5.0"},
     ]
-
     for q in queries:
-        # 1) Coverr API try
         for headers in headers_list:
             try:
                 r = requests.get(
@@ -248,82 +305,127 @@ def fetch_stock_video(query):
                     params={"query": q, "page_size": 10},
                     timeout=30
                 )
+                print(f"Coverr query='{q}' status={r.status_code}")
                 if r.status_code == 200:
                     hits = r.json().get("hits", [])
                     random.shuffle(hits)
                     if FORMAT == "short":
-                        preferred = [h for h in hits if h.get("is_vertical")]
-                        ordered = preferred + hits
+                        ordered = [h for h in hits if h.get("is_vertical")] + hits
                     else:
-                        preferred = [h for h in hits if not h.get("is_vertical")]
-                        ordered = preferred + hits
+                        ordered = [h for h in hits if not h.get("is_vertical")] + hits
                     for hit in ordered:
                         link = extract_coverr_url(hit)
                         if link:
-                            print(f"Coverr clip found for '{q}'")
+                            print(f"Coverr clip found: {link[:100]}")
                             return link
                 elif r.status_code in (401, 403):
+                    print("Coverr auth failed, trying next header...")
                     continue
                 elif r.status_code == 429:
-                    print("Coverr rate limit, waiting 5s...")
                     time.sleep(5)
-                else:
-                    print(f"Coverr error {r.status_code}")
             except Exception as e:
-                print("Coverr fetch failed:", e)
-
-        # 2) Mixkit fallback (bina key)
-        try:
-            slug = q.replace(" ", "-")
-            r = requests.get(
-                f"https://mixkit.co/free-stock-video/{slug}/",
-                headers={"User-Agent": "Mozilla/5.0"},
-                timeout=30
-            )
-            if r.status_code == 200:
-                links = re.findall(r'https://assets\.mixkit\.co/videos/[^"\']+\.mp4', r.text)
-                if links:
-                    print(f"Mixkit fallback clip found for '{q}'")
-                    return random.choice(links)
-        except Exception as e:
-            print("Mixkit fallback failed:", e)
-
+                print("Coverr fetch error:", e)
     return None
 
 
-def download_file(url, out_path):
+def fetch_pollinations_image(query, out_path):
+    prompt = (
+        f"{query}, modern commercial construction and commercial office fitout, "
+        "photorealistic architectural interior, cinematic lighting, high detail, 8k"
+    )
+    encoded = urllib.parse.quote(prompt)
+    for attempt in range(1, 3):
+        seed = random.randint(1, 999999)
+        url = (
+            f"https://image.pollinations.ai/prompt/{encoded}"
+            f"?width={WIDTH}&height={HEIGHT}&nologo=true&seed={seed}&model=flux"
+        )
+        try:
+            print(f"Pollinations attempt {attempt}...")
+            if download_file(url, out_path, min_bytes=15000):
+                print("Pollinations image OK")
+                return True
+        except Exception as e:
+            print("Pollinations error:", e)
+        time.sleep(2)
+    return False
+
+
+def fetch_openverse_image(query, out_path):
     try:
-        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=60, stream=True)
-        r.raise_for_status()
-        with open(out_path, "wb") as f:
-            for chunk in r.iter_content(1024 * 64):
-                if chunk:
-                    f.write(chunk)
-        return os.path.getsize(out_path) > 10000
+        url = "https://api.openverse.org/v1/images/"
+        params = {
+            "q": query,
+            "page_size": 5,
+            "mature": "false"
+        }
+        headers = {
+            "User-Agent": "BlueprintBot/1.0 (https://github.com/imankitpal23/Blueprint-automation)"
+        }
+        r = requests.get(url, params=params, headers=headers, timeout=30)
+        print(f"Openverse status={r.status_code}")
+        if r.status_code == 200:
+            results = r.json().get("results", [])
+            random.shuffle(results)
+            for item in results:
+                img_url = item.get("url")
+                if img_url and download_file(img_url, out_path, min_bytes=12000):
+                    print("Openverse image OK")
+                    return True
     except Exception as e:
-        print("Download failed:", e)
-        return False
+        print("Openverse error:", e)
+    return False
 
 
-def find_devanagari_font(size):
-    patterns = [
-        "/usr/share/fonts/**/NotoSansDevanagari*.ttf",
-        "/usr/share/fonts/**/*Devanagari*.ttf",
-        "/usr/share/fonts/**/*Lohit*Devanagari*.ttf",
-        "/usr/share/fonts/**/NotoSans*.ttf",
-        "/usr/share/fonts/**/DejaVuSans-Bold.ttf",
-    ]
-    for p in patterns:
-        found = glob.glob(p, recursive=True)
-        if found:
-            try:
-                return ImageFont.truetype(found[0], size)
-            except Exception:
-                pass
-    return ImageFont.load_default()
+def fetch_wikimedia_image(query, out_path):
+    try:
+        params = {
+            "action": "query",
+            "generator": "search",
+            "gsrsearch": query,
+            "gsrnamespace": 6,
+            "gsrlimit": 5,
+            "prop": "imageinfo",
+            "iiprop": "url|mime",
+            "iiurlwidth": WIDTH,
+            "format": "json"
+        }
+        headers = {"User-Agent": "BlueprintBot/1.0 (https://github.com/imankitpal23/Blueprint-automation)"}
+        r = requests.get("https://commons.wikimedia.org/w/api.php", params=params, headers=headers, timeout=30)
+        print(f"Wikimedia status={r.status_code}")
+        if r.status_code == 200:
+            pages = r.json().get("query", {}).get("pages", {})
+            items = list(pages.values())
+            random.shuffle(items)
+            for page in items:
+                infos = page.get("imageinfo", [])
+                if not infos:
+                    continue
+                mime = infos[0].get("mime", "")
+                if not mime.startswith("image/"):
+                    continue
+                img_url = infos[0].get("thumburl") or infos[0].get("url")
+                if img_url and download_file(img_url, out_path, min_bytes=12000):
+                    print("Wikimedia image OK")
+                    return True
+    except Exception as e:
+        print("Wikimedia error:", e)
+    return False
 
 
-def make_fallback_bg(out_png, query):
+def fetch_picsum_image(out_path):
+    try:
+        seed = random.randint(1, 999999)
+        url = f"https://picsum.photos/{WIDTH}/{HEIGHT}?random={seed}"
+        if download_file(url, out_path, min_bytes=12000):
+            print("Picsum image OK")
+            return True
+    except Exception as e:
+        print("Picsum error:", e)
+    return False
+
+
+def make_clean_fallback_bg(out_png):
     img = Image.new("RGB", (WIDTH, HEIGHT), (12, 22, 38))
     draw = ImageDraw.Draw(img)
     step = 90
@@ -331,9 +433,32 @@ def make_fallback_bg(out_png, query):
         draw.line([(x, 0), (x, HEIGHT)], fill=(24, 44, 70), width=1)
     for y in range(0, HEIGHT, step):
         draw.line([(0, y), (WIDTH, y)], fill=(24, 44, 70), width=1)
-    font = find_devanagari_font(48)
-    draw.text((70, HEIGHT // 2 - 40), f"Blueprint BOT\n{query}", font=font, fill=(140, 190, 255))
+    font = get_english_font(44)
+    draw.text((70, HEIGHT - 160), "BLUEPRINT BOT", font=font, fill=(120, 190, 255))
     img.save(out_png)
+
+
+def fetch_visual(scene, idx, work_dir):
+    query = (scene.get("visual_query") or "construction site").strip()
+    clip_path = os.path.join(work_dir, f"clip_{idx}.mp4")
+
+    video_url = fetch_coverr_video(query)
+    if video_url and download_file(video_url, clip_path, min_bytes=50000):
+        return "video", clip_path
+
+    image_path = os.path.join(work_dir, f"image_{idx}.jpg")
+    if fetch_pollinations_image(query, image_path):
+        return "image", image_path
+    if fetch_openverse_image(query, image_path):
+        return "image", image_path
+    if fetch_wikimedia_image(query, image_path):
+        return "image", image_path
+    if fetch_picsum_image(image_path):
+        return "image", image_path
+
+    fallback_png = os.path.join(work_dir, f"fallback_{idx}.png")
+    make_clean_fallback_bg(fallback_png)
+    return "image", fallback_png
 
 
 def seconds_to_ass_time(seconds):
@@ -346,7 +471,7 @@ def seconds_to_ass_time(seconds):
 def write_ass_file(scenes, work_dir, out_ass):
     font_size = 58 if FORMAT == "short" else 52
     margin_v = 260 if FORMAT == "short" else 120
-    max_chars = 22 if FORMAT == "short" else 46
+    max_chars = 24 if FORMAT == "short" else 48
 
     lines = [
         "[Script Info]",
@@ -359,7 +484,7 @@ def write_ass_file(scenes, work_dir, out_ass):
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: Default,Noto Sans Devanagari,{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,40,40,{margin_v},1",
+        f"Style: Default,DejaVu Sans,{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,40,40,{margin_v},1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
@@ -372,8 +497,8 @@ def write_ass_file(scenes, work_dir, out_ass):
         start = seconds_to_ass_time(current)
         end = seconds_to_ass_time(current + dur)
 
-        text = scene["narration"].replace("\n", " ").strip()
-        wrapped_lines = textwrap.wrap(text, width=max_chars)[:4]
+        caption_text = (scene.get("caption") or "Blueprint fitout insight").strip()
+        wrapped_lines = textwrap.wrap(caption_text, width=max_chars)[:3]
         ass_text = "\\N".join(wrapped_lines)
 
         lines.append(f"Dialogue: 0,{start},{end},Default,,0,0,0,,{ass_text}")
@@ -389,44 +514,50 @@ def render_scene(idx, scene, work_dir):
     asyncio.run(tts_scene(scene["narration"], audio_path))
     dur = max(audio_duration(audio_path), 2.0)
 
-    clip_path = os.path.join(work_dir, f"clip_{idx}.mp4")
-    video_url = fetch_stock_video(scene.get("visual_query", "construction"))
-    has_clip = False
-    if video_url:
-        has_clip = download_file(video_url, clip_path)
-
-    fallback_png = os.path.join(work_dir, f"fallback_{idx}.png")
-    make_fallback_bg(fallback_png, scene.get("visual_query", "construction"))
+    visual_type, visual_path = fetch_visual(scene, idx, work_dir)
+    print(f"Scene {idx + 1}: visual_type={visual_type}, path={visual_path}")
 
     out_scene = os.path.join(work_dir, f"scene_{idx}.mp4")
+
     scale_crop = (
         f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
         f"crop={WIDTH}:{HEIGHT},fps={TARGET_FPS},"
-        f"eq=brightness=-0.06:saturation=0.9"
+        f"eq=brightness=-0.05:saturation=1.0"
     )
 
-    if has_clip:
+    if visual_type == "video":
         cmd = [
             "ffmpeg", "-y",
-            "-stream_loop", "-1", "-i", clip_path,
+            "-stream_loop", "-1", "-i", visual_path,
             "-i", audio_path,
             "-filter_complex", f"[0:v]{scale_crop}[v]",
             "-map", "[v]", "-map", "1:a",
             "-t", f"{dur:.2f}",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-            "-c:a", "aac", "-b:a", "128k",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
             "-shortest", out_scene
         ]
     else:
+        frames = max(int(dur * TARGET_FPS), 30)
+        zoom_filter = (
+            f"scale={WIDTH*2}:{HEIGHT*2}:force_original_aspect_ratio=increase,"
+            f"crop={WIDTH*2}:{HEIGHT*2},"
+            f"zoompan=z='min(zoom+0.0008,1.18)':"
+            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+            f"d={frames}:s={WIDTH}x{HEIGHT}:fps={TARGET_FPS},"
+            f"eq=brightness=-0.04:saturation=1.05"
+        )
         cmd = [
             "ffmpeg", "-y",
-            "-loop", "1", "-i", fallback_png,
+            "-i", visual_path,
             "-i", audio_path,
-            "-filter_complex", f"[0:v]{scale_crop}[v]",
+            "-filter_complex", f"[0:v]{zoom_filter}[v]",
             "-map", "[v]", "-map", "1:a",
             "-t", f"{dur:.2f}",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-            "-c:a", "aac", "-b:a", "128k",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
             "-shortest", out_scene
         ]
 
@@ -440,38 +571,38 @@ def concat_and_burn_subtitles(scene_files, scenes, out_file, work_dir):
         for sf in scene_files:
             f.write(f"file '{os.path.abspath(sf)}'\n")
 
-    temp_video = os.path.join(work_dir, "temp_video.mp4")
-    run_ffmpeg([
-        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
-        "-i", list_file, "-c", "copy", temp_video
-    ])
-
     ass_file = os.path.join(work_dir, "captions.ass")
     write_ass_file(scenes, work_dir, ass_file)
 
-    # libass subtitles burn
     run_ffmpeg([
         "ffmpeg", "-y",
-        "-i", temp_video,
+        "-f", "concat", "-safe", "0",
+        "-i", list_file,
         "-vf", f"ass={ass_file}",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-        "-c:a", "copy",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+        "-movflags", "+faststart",
         out_file
     ])
+    print("Subtitled universal MP4 ready:", out_file)
 
 
-def make_thumbnail(title, out_jpg):
+def make_thumbnail(meta, out_jpg):
     w, h = (1280, 720)
     img = Image.new("RGB", (w, h), (10, 20, 35))
     draw = ImageDraw.Draw(img)
-    font = find_devanagari_font(60)
-    lines = textwrap.wrap(title, width=28)[:3]
-    y = 180
+
+    title_text = (meta.get("thumbnail_text") or "COMMERCIAL FITOUT INSIGHTS").upper()
+    font = get_english_font(72)
+    lines = textwrap.wrap(title_text, width=20)[:3]
+    y = 190
     for line in lines:
         draw.text((70, y), line, font=font, fill=(255, 255, 255))
-        y += 90
-    small = find_devanagari_font(36)
-    draw.text((70, 620), "BLUEPRINT BOT • Commercial Fitout Insights", font=small, fill=(120, 190, 255))
+        y += 100
+
+    small = get_english_font(36)
+    draw.text((70, 620), "BLUEPRINT BOT", font=small, fill=(120, 190, 255))
     img.save(out_jpg, quality=90)
 
 
@@ -489,7 +620,7 @@ def upload_youtube(video_path, meta, thumbnail_path=None):
     title = meta["title"]
     description = meta.get("description", "")
     if "coverr" not in description.lower():
-        description += "\n\nStock footage provided by Coverr & Mixkit."
+        description += "\n\nVisuals: Coverr / Free image APIs."
     if FORMAT == "short":
         if "#shorts" not in title.lower():
             title = f"{title[:80]} #Shorts"
@@ -552,7 +683,7 @@ def main():
     concat_and_burn_subtitles(scene_files, meta["scenes"], final_path, "work")
 
     thumb_path = os.path.join("work", "thumbnail.jpg")
-    make_thumbnail(meta["title"], thumb_path)
+    make_thumbnail(meta, thumb_path)
 
     print("Final video ready:", final_path, os.path.getsize(final_path), "bytes")
 
