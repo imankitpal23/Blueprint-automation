@@ -67,30 +67,29 @@ def build_prompt(topic):
     return f"""
 You are a YouTube scriptwriter for a channel called "{CONFIG['channel_name']}".
 Niche: {CONFIG['niche']}.
-Language rule: {CONFIG['language']}.
-Write natural spoken Hinglish for narration (Hindi in Devanagari script + English technical terms), suitable for Indian contractors, architects, business owners and fitout clients.
-Avoid generic filler. Give specific numbers, checklists and practical examples (realistic Indian market context).
 
 Topic: {topic}
 
 {structure}
 
-IMPORTANT:
-- "narration" = Hinglish (Devanagari Hindi + English technical words) for TTS voice.
-- "caption" = PURE ENGLISH ONLY, 4 to 8 words, punchy subtitle text. NO Hindi words, NO Roman Hindi (do not use words like kaise, karein, mein, aur, ke). Examples: "3 costly office fitout mistakes", "False ceiling vs MEP conflict".
-- "thumbnail_text" = PURE ENGLISH ONLY, 2 to 5 words, catchy.
-- "visual_query" = short English stock search query (2-4 words) describing concrete visual scene (e.g., "modern office ceiling", "glass partition construction", "HVAC duct installation").
+STRICT LANGUAGE RULES:
+1. "narration": Natural spoken Hinglish (Hindi in Devanagari script + English technical words). This is ONLY for voiceover.
+2. "caption": MUST be 100% PURE ENGLISH ONLY. 4 to 8 words. NO Hindi, NO Devanagari, NO Roman Hindi/Hinglish words (DO NOT use words like kaise, karein, mein, aur, ke, ki, ka, ko, se, hai, hone, wale, kyun, kya, etc.).
+   Good examples: "3 costly office fitout mistakes", "Check fire NOC compliance first", "False ceiling vs MEP conflict".
+3. "thumbnail_text": MUST be 100% PURE ENGLISH ONLY, 2-5 words, uppercase friendly.
+4. "title": Catchy Hinglish/English title (max 90 chars).
+5. "visual_query": short English stock search query (2-4 words) describing a concrete scene (e.g., "modern office ceiling", "glass partition construction", "HVAC duct installation").
 
 Return ONLY valid JSON in this exact format:
 {{
-  "title": "Catchy Hinglish title (max 90 chars)",
-  "thumbnail_text": "Pure English thumbnail text (2-5 words)",
-  "description": "SEO description in Hinglish with hashtags and credit line 'Stock footage provided by Coverr / Free image APIs'",
+  "title": "Catchy title",
+  "thumbnail_text": "PURE ENGLISH THUMBNAIL TEXT",
+  "description": "SEO description with hashtags and credit 'Visuals provided by Coverr / Free image APIs'",
   "tags": ["tag1", "tag2", "tag3", "tag4", "tag5", "tag6", "tag7", "tag8"],
   "scenes": [
     {{
       "narration": "Spoken Hinglish line in Devanagari Hindi + English technical words",
-      "caption": "Pure English subtitle text (4-8 words)",
+      "caption": "PURE ENGLISH subtitle text (4-8 words, no Hindi/Hinglish)",
       "visual_query": "short English visual search query (2-4 words)"
     }}
   ]
@@ -108,6 +107,20 @@ def extract_text_from_gemini_response(data):
     return "".join(p["text"] for p in parts if "text" in p).strip()
 
 
+def sanitize_english_caption(caption, fallback_query="Commercial Fitout Insight"):
+    """Ensure caption has no Devanagari/Hindi; fallback to clean English."""
+    if not caption:
+        return fallback_query.title()
+    # Agar Devanagari mila toh hata do
+    cleaned = re.sub(r"[\u0900-\u097F]+", "", caption).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    # Common Roman Hindi words check (basic safeguard)
+    roman_hindi = r"\b(kaise|karein|mein|aur|ke|ki|ka|ko|se|hai|hone|wale|kyun|kya|kaunsa|kaunse|liye|karna|karte|hota|hoti|hain)\b"
+    if re.search(roman_hindi, cleaned, re.I) or len(cleaned) < 3:
+        return fallback_query.title()
+    return cleaned
+
+
 def parse_json_script(text):
     text = re.sub(r"^```json\s*", "", text, flags=re.S)
     text = re.sub(r"^```\s*", "", text, flags=re.S)
@@ -118,6 +131,15 @@ def parse_json_script(text):
     data = json.loads(m.group(0))
     if not data.get("scenes"):
         raise RuntimeError("No scenes in Gemini output")
+    for scene in data["scenes"]:
+        scene["caption"] = sanitize_english_caption(
+            scene.get("caption", ""),
+            scene.get("visual_query", "Fitout Insight")
+        )
+    data["thumbnail_text"] = sanitize_english_caption(
+        data.get("thumbnail_text", ""),
+        "FITOUT INSIGHTS"
+    ).upper()
     return data
 
 
@@ -230,27 +252,19 @@ def audio_duration(path):
     return float(out)
 
 
-def english_font_path():
+def get_english_font(size):
     patterns = [
         "/usr/share/fonts/**/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/**/LiberationSans-Bold.ttf",
         "/usr/share/fonts/**/NotoSans-Bold.ttf",
-        "/usr/share/fonts/**/DejaVuSans.ttf",
     ]
     for p in patterns:
         found = glob.glob(p, recursive=True)
         if found:
-            return found[0]
-    return None
-
-
-def get_english_font(size):
-    path = english_font_path()
-    if path:
-        try:
-            return ImageFont.truetype(path, size)
-        except Exception:
-            pass
+            try:
+                return ImageFont.truetype(found[0], size)
+            except Exception:
+                pass
     return ImageFont.load_default()
 
 
@@ -267,9 +281,7 @@ def download_file(url, out_path, min_bytes=10000):
             for chunk in r.iter_content(1024 * 64):
                 if chunk:
                     f.write(chunk)
-        size = os.path.getsize(out_path)
-        print(f"Downloaded {out_path}: {size} bytes")
-        return size > min_bytes
+        return os.path.getsize(out_path) > min_bytes
     except Exception as e:
         print("Download failed:", e)
         return False
@@ -289,7 +301,6 @@ def extract_coverr_url(hit):
 
 def fetch_coverr_video(query):
     if not COVERR_KEY:
-        print("Coverr key missing, skipping Coverr.")
         return None
     queries = [query] + CONFIG.get("coverr_fallback_queries", [])
     headers_list = [
@@ -305,7 +316,6 @@ def fetch_coverr_video(query):
                     params={"query": q, "page_size": 10},
                     timeout=30
                 )
-                print(f"Coverr query='{q}' status={r.status_code}")
                 if r.status_code == 200:
                     hits = r.json().get("hits", [])
                     random.shuffle(hits)
@@ -316,15 +326,12 @@ def fetch_coverr_video(query):
                     for hit in ordered:
                         link = extract_coverr_url(hit)
                         if link:
-                            print(f"Coverr clip found: {link[:100]}")
+                            print(f"Coverr clip found for '{q}'")
                             return link
-                elif r.status_code in (401, 403):
-                    print("Coverr auth failed, trying next header...")
-                    continue
                 elif r.status_code == 429:
                     time.sleep(5)
             except Exception as e:
-                print("Coverr fetch error:", e)
+                print("Coverr error:", e)
     return None
 
 
@@ -341,7 +348,6 @@ def fetch_pollinations_image(query, out_path):
             f"?width={WIDTH}&height={HEIGHT}&nologo=true&seed={seed}&model=flux"
         )
         try:
-            print(f"Pollinations attempt {attempt}...")
             if download_file(url, out_path, min_bytes=15000):
                 print("Pollinations image OK")
                 return True
@@ -353,17 +359,12 @@ def fetch_pollinations_image(query, out_path):
 
 def fetch_openverse_image(query, out_path):
     try:
-        url = "https://api.openverse.org/v1/images/"
-        params = {
-            "q": query,
-            "page_size": 5,
-            "mature": "false"
-        }
-        headers = {
-            "User-Agent": "BlueprintBot/1.0 (https://github.com/imankitpal23/Blueprint-automation)"
-        }
-        r = requests.get(url, params=params, headers=headers, timeout=30)
-        print(f"Openverse status={r.status_code}")
+        r = requests.get(
+            "https://api.openverse.org/v1/images/",
+            params={"q": query, "page_size": 5, "mature": "false"},
+            headers={"User-Agent": "BlueprintBot/1.0"},
+            timeout=30
+        )
         if r.status_code == 200:
             results = r.json().get("results", [])
             random.shuffle(results)
@@ -390,9 +391,12 @@ def fetch_wikimedia_image(query, out_path):
             "iiurlwidth": WIDTH,
             "format": "json"
         }
-        headers = {"User-Agent": "BlueprintBot/1.0 (https://github.com/imankitpal23/Blueprint-automation)"}
-        r = requests.get("https://commons.wikimedia.org/w/api.php", params=params, headers=headers, timeout=30)
-        print(f"Wikimedia status={r.status_code}")
+        r = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params=params,
+            headers={"User-Agent": "BlueprintBot/1.0"},
+            timeout=30
+        )
         if r.status_code == 200:
             pages = r.json().get("query", {}).get("pages", {})
             items = list(pages.values())
@@ -401,8 +405,7 @@ def fetch_wikimedia_image(query, out_path):
                 infos = page.get("imageinfo", [])
                 if not infos:
                     continue
-                mime = infos[0].get("mime", "")
-                if not mime.startswith("image/"):
+                if not infos[0].get("mime", "").startswith("image/"):
                     continue
                 img_url = infos[0].get("thumburl") or infos[0].get("url")
                 if img_url and download_file(img_url, out_path, min_bytes=12000):
@@ -475,7 +478,7 @@ def write_ass_file(scenes, work_dir, out_ass):
 
     lines = [
         "[Script Info]",
-        "Title: Blueprint BOT Captions",
+        "Title: Blueprint BOT English Captions",
         "ScriptType: v4.00+",
         f"PlayResX: {WIDTH}",
         f"PlayResY: {HEIGHT}",
@@ -497,7 +500,10 @@ def write_ass_file(scenes, work_dir, out_ass):
         start = seconds_to_ass_time(current)
         end = seconds_to_ass_time(current + dur)
 
-        caption_text = (scene.get("caption") or "Blueprint fitout insight").strip()
+        caption_text = sanitize_english_caption(
+            scene.get("caption", ""),
+            scene.get("visual_query", "Fitout Insight")
+        )
         wrapped_lines = textwrap.wrap(caption_text, width=max_chars)[:3]
         ass_text = "\\N".join(wrapped_lines)
 
@@ -506,7 +512,7 @@ def write_ass_file(scenes, work_dir, out_ass):
 
     with open(out_ass, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
-    print("ASS captions written:", out_ass)
+    print("English ASS captions written:", out_ass)
 
 
 def render_scene(idx, scene, work_dir):
@@ -515,8 +521,6 @@ def render_scene(idx, scene, work_dir):
     dur = max(audio_duration(audio_path), 2.0)
 
     visual_type, visual_path = fetch_visual(scene, idx, work_dir)
-    print(f"Scene {idx + 1}: visual_type={visual_type}, path={visual_path}")
-
     out_scene = os.path.join(work_dir, f"scene_{idx}.mp4")
 
     scale_crop = (
@@ -593,7 +597,10 @@ def make_thumbnail(meta, out_jpg):
     img = Image.new("RGB", (w, h), (10, 20, 35))
     draw = ImageDraw.Draw(img)
 
-    title_text = (meta.get("thumbnail_text") or "COMMERCIAL FITOUT INSIGHTS").upper()
+    title_text = sanitize_english_caption(
+        meta.get("thumbnail_text", ""),
+        "COMMERCIAL FITOUT INSIGHTS"
+    ).upper()
     font = get_english_font(72)
     lines = textwrap.wrap(title_text, width=20)[:3]
     y = 190
