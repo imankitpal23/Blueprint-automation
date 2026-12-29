@@ -1,0 +1,21 @@
+{
+  "active_series": {
+    "topic": "Commercial office fitout ka complete cost breakdown",
+    "series_title": "COMMERCIAL OFFICE FITOUT COST BREAKDOWN",
+    "total_parts": 2,
+    "current_part": 2,
+    "plan": [
+      "Covering basic civil work, flooring, and partition walls.",
+      "Covering electrical, HVAC, furniture, and final budget checklist."
+    ],
+    "parts": [
+      {
+        "part": 1,
+        "title": "OFFICE FITOUT COSTS PART 1 CIVIL WORK",
+        "summary": "This part explains the core civil work and flooring expenses in an office fitout.",
+        "file": "series_files/part_01.mp4",
+        "video_id": null
+      }
+    ]
+  }
+}
