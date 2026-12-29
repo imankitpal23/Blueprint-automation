@@ -51,7 +51,7 @@ SERIES_DIR = "series_files"
 WIDTH, HEIGHT = 1080, 1920
 TARGET_FPS = 30
 
-USED_COVERR_URLS = set()
+USED_COVERR_KEYS = set()
 
 
 def run_ffmpeg(cmd):
@@ -430,85 +430,107 @@ def get_english_font(size):
     return ImageFont.load_default()
 
 
-def download_file(url, out_path, min_bytes=50000):
+def is_image_url(url):
+    u = url.lower()
+    return any(x in u for x in [
+        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg",
+        "imagedelivery.net", "/thumbnail", "/poster", "/thumb"
+    ])
+
+
+def probe_video_url(url):
+    """Check if URL is a valid MP4 or HLS manifest."""
     try:
+        if url.lower().endswith(".m3u8"):
+            r = requests.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=20,
+                stream=True
+            )
+            if r.status_code == 200:
+                txt = r.raw.read(100, decode_content=True).decode("utf-8", errors="ignore")
+                if "#EXTM3U" in txt:
+                    return "hls"
+            return None
+
         r = requests.get(
             url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-            timeout=90,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=20,
             stream=True
         )
-        r.raise_for_status()
-        with open(out_path, "wb") as f:
-            for chunk in r.iter_content(1024 * 64):
-                if chunk:
-                    f.write(chunk)
-        size = os.path.getsize(out_path)
-        print(f"Downloaded {out_path}: {size} bytes")
+        print(f"Probe {url[:90]} -> status={r.status_code} ctype={r.headers.get('Content-Type')}")
+        if r.status_code != 200:
+            return None
+        ctype = (r.headers.get("Content-Type") or "").lower()
+        if "video" in ctype or "octet-stream" in ctype:
+            return "mp4"
+        # Check MP4 signature in first bytes
+        chunk = r.raw.read(64, decode_content=True)
+        if b"ftyp" in chunk or b"moov" in chunk:
+            return "mp4"
+        if b"#EXTM3U" in chunk:
+            return "hls"
+    except Exception as e:
+        print("Probe error:", e)
+    return None
+
+
+def download_media_to_mp4(url, out_path, kind="mp4", min_bytes=40000):
+    try:
+        if kind == "hls":
+            print(f"Downloading HLS via ffmpeg: {url[:90]}")
+            res = subprocess.run(
+                [
+                    "ffmpeg", "-y",
+                    "-i", url,
+                    "-c", "copy",
+                    "-bsf:a", "aac_adtstoasc",
+                    out_path
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=120
+            )
+            if res.returncode != 0:
+                # Retry with re-encode if copy failed
+                res = subprocess.run(
+                    [
+                        "ffmpeg", "-y",
+                        "-i", url,
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                        "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-b:a", "128k",
+                        out_path
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=120
+                )
+            if res.returncode != 0:
+                print("HLS download failed:", res.stderr[-500:])
+                return False
+        else:
+            r = requests.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+                timeout=90,
+                stream=True
+            )
+            r.raise_for_status()
+            with open(out_path, "wb") as f:
+                for chunk in r.iter_content(1024 * 64):
+                    if chunk:
+                        f.write(chunk)
+        size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
+        print(f"Saved {out_path}: {size} bytes")
         return size > min_bytes
     except Exception as e:
-        print("Download failed:", e)
+        print("Download media failed:", e)
         return False
-
-
-def collect_candidate_urls(obj, key_path=""):
-    candidates = []
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            kp = f"{key_path}.{k}" if key_path else str(k)
-            candidates.extend(collect_candidate_urls(v, kp))
-    elif isinstance(obj, list):
-        for item in obj:
-            candidates.extend(collect_candidate_urls(item, key_path))
-    elif isinstance(obj, str):
-        val = obj.strip()
-        if val.lower().startswith("http"):
-            kl = key_path.lower()
-            vl = val.lower()
-            # Ignore images/posters/thumbnails
-            if any(x in kl for x in ["poster", "thumbnail", "thumb", "image", "cover"]):
-                return []
-            if any(x in vl for x in [".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg"]):
-                return []
-            score = 0
-            if ".mp4" in vl:
-                score += 50
-            if "mp4" in kl:
-                score += 40
-            if "download" in kl:
-                score += 30
-            if any(x in kl for x in ["hd", "max", "large", "1080", "720"]):
-                score += 20
-            if any(x in kl for x in ["sd", "preview", "small"]):
-                score += 10
-            if any(x in kl for x in ["video", "urls", "url", "file", "source", "link", "path"]):
-                score += 5
-            if score > 0:
-                candidates.append((score, key_path, val))
-    return candidates
-
-
-def pick_best_mp4(hit):
-    # 1) Known Coverr urls dict
-    urls = hit.get("urls")
-    if isinstance(urls, dict):
-        for k in ("mp4_download", "mp4", "mp4_preview", "hd", "sd", "max", "video", "url"):
-            v = urls.get(k)
-            if isinstance(v, str) and v.strip().lower().startswith("http"):
-                return v.strip()
-
-    # 2) Direct fields on hit
-    for k in ("mp4_download", "download_url", "video_url", "mp4", "url", "source"):
-        v = hit.get(k)
-        if isinstance(v, str) and v.strip().lower().startswith("http"):
-            return v.strip()
-
-    # 3) Recursive candidate search
-    cands = collect_candidate_urls(hit)
-    if not cands:
-        return None
-    cands.sort(key=lambda x: x[0], reverse=True)
-    return cands[0][2]
 
 
 def extract_hits_from_json(js):
@@ -522,62 +544,146 @@ def extract_hits_from_json(js):
     return []
 
 
-def request_coverr(query=None, page_size=20):
-    if not COVERR_KEY:
-        raise RuntimeError("COVERR_API_KEY missing in GitHub Secrets!")
-
-    endpoints = ["https://api.coverr.co/videos"]
-    headers_options = [
+def get_coverr_headers_options():
+    return [
         {"Authorization": f"Bearer {COVERR_KEY}", "User-Agent": "Mozilla/5.0"},
         {"x-api-key": COVERR_KEY, "User-Agent": "Mozilla/5.0"},
         {"Authorization": COVERR_KEY, "User-Agent": "Mozilla/5.0"},
     ]
 
+
+def request_coverr(query=None, page_size=20):
+    if not COVERR_KEY:
+        raise RuntimeError("COVERR_API_KEY missing in GitHub Secrets!")
+
     q_label = query if query else "FEED"
-    for base in endpoints:
-        for headers in headers_options:
-            params = {"page_size": page_size, "v": "3.6"}
-            if query:
-                params["query"] = query
-            try:
-                r = requests.get(base, headers=headers, params=params, timeout=30)
-                print(f"Coverr {base} query='{q_label}' status={r.status_code}")
-                if r.status_code == 200:
-                    js = r.json()
-                    hits = extract_hits_from_json(js)
-                    print(f"Coverr hits: {len(hits)}")
-                    if hits:
-                        return hits
-                elif r.status_code == 429:
-                    print("Coverr rate limit 429, waiting 5s...")
-                    time.sleep(5)
-                elif r.status_code in (401, 403):
-                    print(f"Coverr auth issue {r.status_code}: {r.text[:200]}")
-            except Exception as e:
-                print("Coverr request exception:", e)
+    for headers in get_coverr_headers_options():
+        params = {"page_size": page_size, "v": "3.6"}
+        if query:
+            params["query"] = query
+        try:
+            r = requests.get("https://api.coverr.co/videos", headers=headers, params=params, timeout=30)
+            print(f"Coverr search query='{q_label}' status={r.status_code}")
+            if r.status_code == 200:
+                hits = extract_hits_from_json(r.json())
+                print(f"Coverr hits: {len(hits)}")
+                if hits:
+                    return hits
+            elif r.status_code == 429:
+                print("Coverr rate limit 429, waiting 5s...")
+                time.sleep(5)
+            elif r.status_code in (401, 403):
+                print(f"Coverr auth issue {r.status_code}: {r.text[:200]}")
+        except Exception as e:
+            print("Coverr search exception:", e)
     return []
 
 
-def pick_unused_coverr_url(hits):
-    if not hits:
-        return None
-    random.shuffle(hits)
-    vertical = [h for h in hits if isinstance(h, dict) and h.get("is_vertical")]
-    ordered = vertical + [h for h in hits if h not in vertical]
-    for hit in ordered:
-        link = pick_best_mp4(hit)
-        if link and link not in USED_COVERR_URLS:
-            USED_COVERR_URLS.add(link)
-            return link
-    for hit in ordered:
-        link = pick_best_mp4(hit)
-        if link:
-            USED_COVERR_URLS.add(link)
-            return link
+def find_video_url_in_obj(obj):
+    """Recursively search for valid video URLs (mp4/m3u8) in API JSON."""
+    if isinstance(obj, dict):
+        # check known keys first
+        for k in ("mp4_download", "mp4", "mp4_preview", "hd", "sd", "max", "video", "url", "download_url"):
+            v = obj.get(k)
+            if isinstance(v, str) and v.strip().lower().startswith("http"):
+                u = v.strip()
+                if not is_image_url(u) and (".mp4" in u.lower() or ".m3u8" in u.lower() or "videodelivery.net" in u.lower()):
+                    return u
+        for k, v in obj.items():
+            if k in ("poster", "thumbnail", "thumb", "image", "cover"):
+                continue
+            res = find_video_url_in_obj(v)
+            if res:
+                return res
+    elif isinstance(obj, list):
+        for item in obj:
+            res = find_video_url_in_obj(item)
+            if res:
+                return res
+    elif isinstance(obj, str):
+        u = obj.strip()
+        if u.lower().startswith("http") and not is_image_url(u):
+            if ".mp4" in u.lower() or ".m3u8" in u.lower() or "videodelivery.net" in u.lower():
+                return u
     return None
 
 
-def fetch_coverr_video(query):
+def fetch_coverr_video_detail(video_id):
+    if not video_id:
+        return None
+    endpoints = [
+        f"https://api.coverr.co/videos/{video_id}",
+        f"https://api.coverr.co/v3/videos/{video_id}",
+    ]
+    for headers in get_coverr_headers_options():
+        for url in endpoints:
+            try:
+                r = requests.get(url, headers=headers, params={"v": "3.6"}, timeout=20)
+                if r.status_code == 200:
+                    js = r.json()
+                    found = find_video_url_in_obj(js)
+                    if found:
+                        print(f"Coverr detail API returned video URL: {found[:100]}")
+                        return found
+            except Exception as e:
+                print("Coverr detail fetch error:", e)
+    return None
+
+
+def resolve_coverr_hit(hit):
+    """Return (url, kind) where kind is 'mp4' or 'hls' for a Coverr hit."""
+    if not isinstance(hit, dict):
+        return None, None
+
+    hit_id = hit.get("video_id") or hit.get("id")
+    base = hit.get("base_filename")
+    pb = hit.get("playback_id")
+
+    # 1) Direct video URL inside hit (if any)
+    direct = find_video_url_in_obj(hit)
+    if direct:
+        kind = probe_video_url(direct)
+        if kind:
+            return direct, kind
+
+    # 2) Coverr single-video detail API
+    detail_url = fetch_coverr_video_detail(hit_id)
+    if detail_url:
+        kind = probe_video_url(detail_url)
+        if kind:
+            return detail_url, kind
+
+    # 3) Coverr CDN patterns from base_filename
+    if base:
+        cdn_candidates = [
+            f"https://cdn.coverr.co/videos/{base}/720p.mp4",
+            f"https://cdn.coverr.co/videos/{base}/1080p.mp4",
+            f"https://cdn.coverr.co/videos/{base}/360p.mp4",
+            f"https://cdn.coverr.co/videos/{base}/720p",
+            f"https://cdn.coverr.co/videos/{base}/1080p",
+            f"https://cdn.coverr.co/videos/{base}/original.mp4",
+            f"https://cdn.coverr.co/videos/{base}/{base}.mp4",
+        ]
+        for c in cdn_candidates:
+            kind = probe_video_url(c)
+            if kind:
+                return c, kind
+
+    # 4) Cloudflare Stream from playback_id
+    if pb:
+        cf_candidates = [
+            (f"https://videodelivery.net/{pb}/downloads/default.mp4", "mp4"),
+            (f"https://videodelivery.net/{pb}/manifest/video.m3u8", "hls"),
+        ]
+        for url, expected_kind in cf_candidates:
+            kind = probe_video_url(url)
+            if kind:
+                return url, kind
+
+    return None, None
+
+
+def fetch_and_download_coverr_clip(query, clip_path):
     q_clean = re.sub(r"[^a-zA-Z0-9\s]", " ", query or "").strip().lower()
     words = [w for w in q_clean.split() if w]
     core_kw = words[0] if words else "office"
@@ -591,27 +697,60 @@ def fetch_coverr_video(query):
         if kw not in search_queries:
             search_queries.append(kw)
 
+    seen_ids = set()
+
     for sq in search_queries:
         hits = request_coverr(query=sq, page_size=20)
-        if hits:
-            link = pick_unused_coverr_url(hits)
-            if link:
-                print(f"Selected Coverr clip for query '{sq}': {link[:120]}")
-                return link
-            sample = hits[0]
-            print("DEBUG sample hit full keys:", list(sample.keys()))
-            print("DEBUG sample hit json:", json.dumps(sample, ensure_ascii=False)[:1500])
+        if not hits:
+            continue
 
+        random.shuffle(hits)
+        vertical = [h for h in hits if isinstance(h, dict) and h.get("is_vertical")]
+        ordered = vertical + [h for h in hits if h not in vertical]
+
+        for hit in ordered:
+            if not isinstance(hit, dict):
+                continue
+            uid = hit.get("video_id") or hit.get("id") or hit.get("base_filename")
+            if not uid or uid in seen_ids:
+                continue
+            seen_ids.add(uid)
+
+            if uid in USED_COVERR_KEYS and len(seen_ids) < 5:
+                continue
+
+            url, kind = resolve_coverr_hit(hit)
+            if not url:
+                continue
+
+            print(f"Resolved Coverr clip ({kind}) for '{sq}': {url[:110]}")
+            if download_media_to_mp4(url, clip_path, kind=kind, min_bytes=40000):
+                USED_COVERR_KEYS.add(uid)
+                print(f"Coverr clip downloaded successfully for query='{sq}'")
+                return True
+
+    # Last resort: Coverr main feed (still Coverr only)
     hits = request_coverr(query=None, page_size=30)
-    if hits:
-        link = pick_unused_coverr_url(hits)
-        if link:
-            print(f"Selected Coverr main feed clip: {link[:120]}")
-            return link
+    random.shuffle(hits)
+    for hit in hits:
+        if not isinstance(hit, dict):
+            continue
+        uid = hit.get("video_id") or hit.get("id") or hit.get("base_filename")
+        if not uid or uid in seen_ids:
+            continue
+        seen_ids.add(uid)
+        url, kind = resolve_coverr_hit(hit)
+        if not url:
+            continue
+        print(f"Resolved Coverr feed clip ({kind}): {url[:110]}")
+        if download_media_to_mp4(url, clip_path, kind=kind, min_bytes=40000):
+            USED_COVERR_KEYS.add(uid)
+            print("Coverr main feed clip downloaded successfully")
+            return True
 
     raise RuntimeError(
-        f"Coverr se koi clip nahi mila (query='{query}'). "
-        "Debug log mein sample hit json check karo."
+        f"Coverr se koi valid video clip download nahi ho paya (query='{query}'). "
+        "Logs mein probe/status check karo."
     )
 
 
@@ -678,9 +817,7 @@ def render_scene(idx, scene, work_dir):
     dur = max(audio_duration(audio_path), 2.0)
 
     clip_path = os.path.join(work_dir, f"clip_{idx}.mp4")
-    video_url = fetch_coverr_video(scene.get("visual_query", "office"))
-    if not download_file(video_url, clip_path, min_bytes=50000):
-        raise RuntimeError(f"Coverr clip download failed for scene {idx+1}: {video_url}")
+    fetch_and_download_coverr_clip(scene.get("visual_query", "office"), clip_path)
 
     out_scene = os.path.join(work_dir, f"scene_{idx}.mp4")
 
