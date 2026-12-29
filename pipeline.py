@@ -481,10 +481,10 @@ def collect_candidate_urls(obj, key_path=""):
                 score += 20
             if any(x in kl for x in ["sd", "preview", "small"]):
                 score += 10
-            if any(x in kl for x in ["video", "urls", "url", "file", "source"]):
+            if any(x in kl for x in ["video", "urls", "url", "file", "source", "link", "path"]):
                 score += 5
             if score > 0:
-                candidates.append((score, kp, val))
+                candidates.append((score, key_path, val))
     return candidates
 
 
@@ -498,7 +498,7 @@ def pick_best_mp4(hit):
                 return v.strip()
 
     # 2) Direct fields on hit
-    for k in ("mp4_download", "download_url", "video_url", "mp4", "url"):
+    for k in ("mp4_download", "download_url", "video_url", "mp4", "url", "source"):
         v = hit.get(k)
         if isinstance(v, str) and v.strip().lower().startswith("http"):
             return v.strip()
@@ -569,7 +569,6 @@ def pick_unused_coverr_url(hits):
         if link and link not in USED_COVERR_URLS:
             USED_COVERR_URLS.add(link)
             return link
-    # If all already used, allow reuse
     for hit in ordered:
         link = pick_best_mp4(hit)
         if link:
@@ -592,29 +591,27 @@ def fetch_coverr_video(query):
         if kw not in search_queries:
             search_queries.append(kw)
 
-    # 1) Query-based search strictly on Coverr (first match wins)
     for sq in search_queries:
         hits = request_coverr(query=sq, page_size=20)
+        if hits:
+            link = pick_unused_coverr_url(hits)
+            if link:
+                print(f"Selected Coverr clip for query '{sq}': {link[:120]}")
+                return link
+            sample = hits[0]
+            print("DEBUG sample hit full keys:", list(sample.keys()))
+            print("DEBUG sample hit json:", json.dumps(sample, ensure_ascii=False)[:1500])
+
+    hits = request_coverr(query=None, page_size=30)
+    if hits:
         link = pick_unused_coverr_url(hits)
         if link:
-            print(f"Selected Coverr clip for query '{sq}': {link[:120]}")
+            print(f"Selected Coverr main feed clip: {link[:120]}")
             return link
-        elif hits:
-            sample = hits[0]
-            print("DEBUG sample hit keys:", list(sample.keys())[:10])
-            if isinstance(sample.get("urls"), dict):
-                print("DEBUG sample urls keys:", list(sample["urls"].keys())[:10])
-
-    # 2) Coverr main feed (still Coverr only)
-    hits = request_coverr(query=None, page_size=30)
-    link = pick_unused_coverr_url(hits)
-    if link:
-        print(f"Selected Coverr main feed clip: {link[:120]}")
-        return link
 
     raise RuntimeError(
         f"Coverr se koi clip nahi mila (query='{query}'). "
-        "Debug logs mein hit/urls keys check karo."
+        "Debug log mein sample hit json check karo."
     )
 
 
