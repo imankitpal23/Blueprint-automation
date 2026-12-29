@@ -119,7 +119,7 @@ STRICT LANGUAGE RULES:
 - "part_summary": PURE ENGLISH, 1 short sentence summary of Part 1.
 - "narration": spoken Hinglish (Devanagari Hindi + English technical words) for TTS voiceover.
 - "caption": PURE ENGLISH ONLY, 4-8 words, punchy subtitle. NO Hindi/Devanagari/Roman Hindi words.
-- "visual_query": MUST be 1-2 simple broad English visual words that exist in stock video libraries like Coverr (examples: "office", "construction", "building", "interior", "architecture", "ceiling", "lighting", "blueprint"). Do NOT use abstract/specific technical terms like "Fire NOC" or "BOQ".
+- "visual_query": MUST be 1-2 simple broad English visual words that exist in stock video libraries like Coverr (examples: "office", "construction", "building", "interior", "architecture", "ceiling", "lighting", "blueprint").
 - "description": Hinglish SEO description with hashtags + credit 'Stock footage provided by Coverr'.
 
 Return ONLY valid JSON:
@@ -344,6 +344,7 @@ async def _edge_tts_try(text, out_mp3):
 
 
 async def tts_scene(text, out_mp3):
+    # 1) Google Cloud TTS (if credentials secret is provided)
     if texttospeech is not None and os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
         try:
             client = texttospeech.TextToSpeechClient()
@@ -372,6 +373,7 @@ async def tts_scene(text, out_mp3):
         except Exception as e:
             print(f"Google Cloud TTS failed: {e}")
 
+    # 2) Edge-TTS with limited retries
     last_err = None
     for attempt in range(1, 4):
         try:
@@ -385,15 +387,19 @@ async def tts_scene(text, out_mp3):
             print(f"Edge-TTS fail attempt {attempt}: {e}. Waiting {wait}s...")
             await asyncio.sleep(wait)
 
+    # 3) gTTS fallback with multiple TLDs
     if gTTS is not None:
-        try:
-            tts = gTTS(text=text, lang="hi", tld="co.in", slow=False)
-            tts.save(out_mp3)
-            if os.path.getsize(out_mp3) > 1000:
-                print("TTS ok via gTTS fallback")
-                return
-        except Exception as e:
-            print(f"gTTS failed: {e}")
+        for tld in ["co.in", "com", "com.au", "co.uk", "ca", "ie"]:
+            for sub_attempt in range(1, 3):
+                try:
+                    tts = gTTS(text=text, lang="hi", tld=tld, slow=False)
+                    tts.save(out_mp3)
+                    if os.path.getsize(out_mp3) > 1000:
+                        print(f"TTS ok via gTTS fallback (tld={tld}, attempt={sub_attempt})")
+                        return
+                except Exception as e:
+                    print(f"gTTS fail tld={tld} attempt={sub_attempt}: {e}")
+                    time.sleep(2)
 
     raise RuntimeError(f"All TTS engines failed. Last Edge error: {last_err}")
 
@@ -498,7 +504,7 @@ def request_coverr(query=None, page_size=20):
 
     for base in endpoints:
         for headers in headers_options:
-            params = {"page_size": page_size}
+            params = {"page_size": page_size, "v": "3.6"}
             if query:
                 params["query"] = query
             try:
@@ -531,7 +537,6 @@ def pick_unused_coverr_url(hits):
         if link and link not in USED_COVERR_URLS:
             USED_COVERR_URLS.add(link)
             return link
-    # if all already used, allow reuse as last resort
     for hit in ordered:
         link = pick_best_mp4(hit)
         if link:
@@ -554,7 +559,6 @@ def fetch_coverr_video(query):
         if kw not in search_queries:
             search_queries.append(kw)
 
-    # 1) Query-based search strictly on Coverr
     for sq in search_queries:
         hits = request_coverr(query=sq, page_size=20)
         link = pick_unused_coverr_url(hits)
@@ -562,7 +566,6 @@ def fetch_coverr_video(query):
             print(f"Selected Coverr clip for query '{sq}': {link[:120]}")
             return link
 
-    # 2) Coverr main/popular feed (still Coverr only)
     hits = request_coverr(query=None, page_size=30)
     link = pick_unused_coverr_url(hits)
     if link:
