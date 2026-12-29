@@ -119,7 +119,7 @@ STRICT LANGUAGE RULES:
 - "part_summary": PURE ENGLISH, 1 short sentence summary of Part 1.
 - "narration": spoken Hinglish (Devanagari Hindi + English technical words) for TTS voiceover.
 - "caption": PURE ENGLISH ONLY, 4-8 words, punchy subtitle. NO Hindi/Devanagari/Roman Hindi words.
-- "visual_query": MUST be 1-2 simple broad English visual words that exist in stock video libraries like Coverr (examples: "office", "construction", "building", "interior", "architecture", "ceiling", "lighting", "blueprint").
+- "visual_query": MUST be 1-2 simple broad English visual words that exist in stock video libraries like Coverr (examples: "office", "construction", "building", "interior", "architecture", "ceiling", "lighting").
 - "description": Hinglish SEO description with hashtags + credit 'Stock footage provided by Coverr'.
 
 Return ONLY valid JSON:
@@ -182,7 +182,7 @@ Rules:
 - Strictly no repetition from previous parts.
 - "narration": spoken Hinglish (Devanagari Hindi + English technical words) for TTS.
 - "caption": PURE ENGLISH ONLY, 4-8 words, no Hindi/Roman Hindi words.
-- "visual_query": MUST be 1-2 simple broad English visual words that exist in Coverr (examples: "office", "construction", "building", "interior", "architecture", "ceiling", "lighting", "blueprint").
+- "visual_query": MUST be 1-2 simple broad English visual words that exist in Coverr (examples: "office", "construction", "building", "interior", "architecture", "ceiling", "lighting").
 - "part_title": PURE ENGLISH ONLY, max 60 chars.
 - "part_summary": PURE ENGLISH one sentence.
 
@@ -375,7 +375,7 @@ async def tts_scene(text, out_mp3):
 
     # 2) Edge-TTS with limited retries
     last_err = None
-    for attempt in range(1, 4):
+    for attempt in range(1, 3):
         try:
             await _edge_tts_try(text, out_mp3)
             if os.path.getsize(out_mp3) > 1000:
@@ -451,30 +451,64 @@ def download_file(url, out_path, min_bytes=50000):
         return False
 
 
-def find_mp4_urls(obj):
-    urls = []
+def collect_candidate_urls(obj, key_path=""):
+    candidates = []
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if isinstance(v, str) and ".mp4" in v.lower() and v.lower().startswith("http"):
-                urls.append((k, v))
-            else:
-                urls.extend(find_mp4_urls(v))
+            kp = f"{key_path}.{k}" if key_path else str(k)
+            candidates.extend(collect_candidate_urls(v, kp))
     elif isinstance(obj, list):
         for item in obj:
-            urls.extend(find_mp4_urls(item))
-    return urls
+            candidates.extend(collect_candidate_urls(item, key_path))
+    elif isinstance(obj, str):
+        val = obj.strip()
+        if val.lower().startswith("http"):
+            kl = key_path.lower()
+            vl = val.lower()
+            # Ignore images/posters/thumbnails
+            if any(x in kl for x in ["poster", "thumbnail", "thumb", "image", "cover"]):
+                return []
+            if any(x in vl for x in [".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg"]):
+                return []
+            score = 0
+            if ".mp4" in vl:
+                score += 50
+            if "mp4" in kl:
+                score += 40
+            if "download" in kl:
+                score += 30
+            if any(x in kl for x in ["hd", "max", "large", "1080", "720"]):
+                score += 20
+            if any(x in kl for x in ["sd", "preview", "small"]):
+                score += 10
+            if any(x in kl for x in ["video", "urls", "url", "file", "source"]):
+                score += 5
+            if score > 0:
+                candidates.append((score, kp, val))
+    return candidates
 
 
 def pick_best_mp4(hit):
-    found = find_mp4_urls(hit)
-    if not found:
+    # 1) Known Coverr urls dict
+    urls = hit.get("urls")
+    if isinstance(urls, dict):
+        for k in ("mp4_download", "mp4", "mp4_preview", "hd", "sd", "max", "video", "url"):
+            v = urls.get(k)
+            if isinstance(v, str) and v.strip().lower().startswith("http"):
+                return v.strip()
+
+    # 2) Direct fields on hit
+    for k in ("mp4_download", "download_url", "video_url", "mp4", "url"):
+        v = hit.get(k)
+        if isinstance(v, str) and v.strip().lower().startswith("http"):
+            return v.strip()
+
+    # 3) Recursive candidate search
+    cands = collect_candidate_urls(hit)
+    if not cands:
         return None
-    priority = ["mp4_download", "mp4", "mp4_preview", "video", "url"]
-    for p in priority:
-        for k, v in found:
-            if p in k.lower():
-                return v
-    return found[0][1]
+    cands.sort(key=lambda x: x[0], reverse=True)
+    return cands[0][2]
 
 
 def extract_hits_from_json(js):
@@ -492,16 +526,14 @@ def request_coverr(query=None, page_size=20):
     if not COVERR_KEY:
         raise RuntimeError("COVERR_API_KEY missing in GitHub Secrets!")
 
-    endpoints = [
-        "https://api.coverr.co/videos",
-        "https://api.coverr.co/v3/videos",
-    ]
+    endpoints = ["https://api.coverr.co/videos"]
     headers_options = [
         {"Authorization": f"Bearer {COVERR_KEY}", "User-Agent": "Mozilla/5.0"},
         {"x-api-key": COVERR_KEY, "User-Agent": "Mozilla/5.0"},
         {"Authorization": COVERR_KEY, "User-Agent": "Mozilla/5.0"},
     ]
 
+    q_label = query if query else "FEED"
     for base in endpoints:
         for headers in headers_options:
             params = {"page_size": page_size, "v": "3.6"}
@@ -509,7 +541,7 @@ def request_coverr(query=None, page_size=20):
                 params["query"] = query
             try:
                 r = requests.get(base, headers=headers, params=params, timeout=30)
-                print(f"Coverr {base} query='{query}' status={r.status_code}")
+                print(f"Coverr {base} query='{q_label}' status={r.status_code}")
                 if r.status_code == 200:
                     js = r.json()
                     hits = extract_hits_from_json(js)
@@ -537,6 +569,7 @@ def pick_unused_coverr_url(hits):
         if link and link not in USED_COVERR_URLS:
             USED_COVERR_URLS.add(link)
             return link
+    # If all already used, allow reuse
     for hit in ordered:
         link = pick_best_mp4(hit)
         if link:
@@ -559,13 +592,20 @@ def fetch_coverr_video(query):
         if kw not in search_queries:
             search_queries.append(kw)
 
+    # 1) Query-based search strictly on Coverr (first match wins)
     for sq in search_queries:
         hits = request_coverr(query=sq, page_size=20)
         link = pick_unused_coverr_url(hits)
         if link:
             print(f"Selected Coverr clip for query '{sq}': {link[:120]}")
             return link
+        elif hits:
+            sample = hits[0]
+            print("DEBUG sample hit keys:", list(sample.keys())[:10])
+            if isinstance(sample.get("urls"), dict):
+                print("DEBUG sample urls keys:", list(sample["urls"].keys())[:10])
 
+    # 2) Coverr main feed (still Coverr only)
     hits = request_coverr(query=None, page_size=30)
     link = pick_unused_coverr_url(hits)
     if link:
@@ -574,7 +614,7 @@ def fetch_coverr_video(query):
 
     raise RuntimeError(
         f"Coverr se koi clip nahi mila (query='{query}'). "
-        "COVERR_API_KEY, rate limit ya account access check karo."
+        "Debug logs mein hit/urls keys check karo."
     )
 
 
