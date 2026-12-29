@@ -14,6 +14,7 @@
   "max_output_tokens": 8192,
   "thinking_level": "MINIMAL",
   "tts_voice": "hi-IN-MadhurNeural",
+  "google_tts_voice": "hi-IN-Wavenet-B",
   "tts_rate": "+5%",
   "privacy_status": "public",
   "min_series_parts": 3,
