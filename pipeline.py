@@ -683,32 +683,138 @@ def resolve_coverr_hit(hit):
     return None, None
 
 
-def fetch_and_download_coverr_clip(query, clip_path):
-    q_clean = re.sub(r"[^a-zA-Z0-9\s]", " ", query or "").strip().lower()
-    words = [w for w in q_clean.split() if w]
-    core_kw = words[0] if words else "office"
+def coverr_hit_description(hit):
+    """Collect searchable descriptive fields from a Coverr result."""
+    fields = {
+        "title", "name", "description", "tags", "keywords", "category",
+        "categories", "slug", "alt", "caption"
+    }
+    found = []
 
-    search_queries = []
-    if q_clean:
-        search_queries.append(q_clean)
-    if core_kw not in search_queries:
-        search_queries.append(core_kw)
-    for kw in CONFIG.get("coverr_keyword_pool", ["office", "construction", "building"]):
-        if kw not in search_queries:
-            search_queries.append(kw)
+    def walk(value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if key.lower() in fields:
+                    if isinstance(child, str):
+                        found.append(child)
+                    elif isinstance(child, list):
+                        found.extend(str(x) for x in child if isinstance(x, (str, int, float)))
+                if isinstance(child, (dict, list)):
+                    walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child)
 
+    walk(hit)
+    return " ".join(found).lower()
+
+
+def coverr_search_queries(visual_query, caption):
+    """Prefer scene-specific Coverr searches and avoid a generic feed fallback."""
+    stop = {
+        "and", "the", "for", "with", "from", "into", "cost", "costs",
+        "investment", "breakdown", "watch", "next", "part", "commercial",
+        "insight", "insights", "guide", "video"
+    }
+    queries = []
+    caption_words = re.findall(r"[a-zA-Z]{3,}", (caption or "").lower())
+    specific = [w for w in caption_words if w not in stop]
+    if specific:
+        queries.append(" ".join(specific[:3]))
+        if len(specific) > 1:
+            queries.append(" ".join(specific[:2]))
+    visual = re.sub(r"[^a-zA-Z0-9\s]", " ", visual_query or "").strip().lower()
+    if visual:
+        queries.append(visual)
+    return list(dict.fromkeys(q for q in queries if q))
+
+
+def coverr_hit_matches_scene(hit, caption, visual_query):
+    """Reject known error-page footage and require scene words in clip metadata."""
+    description = coverr_hit_description(hit)
+    if not description:
+        print("Skipping Coverr hit with no descriptive metadata; relevance cannot be checked.")
+        return False
+
+    bad_markers = (
+        "404", "page not found", "not found page", "error page", "website error",
+        "sneaker", "sneakers", "footwear", "shoes"
+    )
+    if any(marker in description for marker in bad_markers):
+        print(f"Skipping irrelevant Coverr hit: {description[:160]}")
+        return False
+
+    stop = {
+        "and", "the", "for", "with", "from", "into", "cost", "costs",
+        "investment", "breakdown", "watch", "next", "part", "commercial",
+        "insight", "insights", "guide", "video"
+    }
+    concrete = [
+        w for w in re.findall(r"[a-zA-Z]{3,}", (caption or "").lower())
+        if w not in stop
+    ]
+    query_words = re.findall(r"[a-zA-Z]{3,}", (visual_query or "").lower())
+    generic = {"office", "construction", "building", "interior", "architecture", "fitout"}
+    concrete = [w for w in concrete if w not in generic]
+    if not concrete:
+        concrete = query_words
+    synonyms = {
+        "partition": {"partition", "drywall", "wall", "walls"},
+        "walls": {"partition", "drywall", "wall", "walls"},
+        "flooring": {"floor", "flooring", "tile", "tiles", "wooden"},
+        "tiles": {"floor", "flooring", "tile", "tiles", "wooden"},
+        "electrical": {"electrical", "electricity", "wiring", "cable", "lighting"},
+        "hvac": {"hvac", "ventilation", "air conditioning", "air conditioner"},
+    }
+    terms = set()
+    for word in concrete:
+        terms.update(synonyms.get(word, {word}))
+    matched = [term for term in terms if term in description]
+    if not matched:
+        print(
+            "Skipping Coverr hit without a scene-topic match: "
+            f"caption='{caption}' description='{description[:160]}'"
+        )
+        return False
+    return True
+
+
+def validate_downloaded_video(path):
+    """Use ffprobe to ensure the downloaded candidate is an actual video file."""
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=codec_name,width,height",
+                "-show_entries", "format=duration", "-of", "json", path
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20
+        )
+        if result.returncode != 0:
+            print("Downloaded candidate failed ffprobe validation.")
+            return False
+        info = json.loads(result.stdout or "{}")
+        streams = info.get("streams") or []
+        duration = float((info.get("format") or {}).get("duration") or 0)
+        if not streams or duration < 1:
+            print("Downloaded candidate has no usable video stream or is too short.")
+            return False
+        return True
+    except Exception as e:
+        print("Downloaded candidate validation failed:", e)
+        return False
+
+
+def fetch_and_download_coverr_clip(query, clip_path, caption=""):
+    search_queries = coverr_search_queries(query, caption)
     seen_ids = set()
 
     for sq in search_queries:
-        hits = request_coverr(query=sq, page_size=20)
+        hits = request_coverr(query=sq, page_size=30)
         if not hits:
             continue
 
-        random.shuffle(hits)
-        vertical = [h for h in hits if isinstance(h, dict) and h.get("is_vertical")]
-        ordered = vertical + [h for h in hits if h not in vertical]
-
-        for hit in ordered:
+        for hit in hits:
             if not isinstance(hit, dict):
                 continue
             uid = hit.get("video_id") or hit.get("id") or hit.get("base_filename")
@@ -716,7 +822,9 @@ def fetch_and_download_coverr_clip(query, clip_path):
                 continue
             seen_ids.add(uid)
 
-            if uid in USED_COVERR_KEYS and len(seen_ids) < 5:
+            if not coverr_hit_matches_scene(hit, caption, query):
+                continue
+            if uid in USED_COVERR_KEYS:
                 continue
 
             url, kind = resolve_coverr_hit(hit)
@@ -724,33 +832,30 @@ def fetch_and_download_coverr_clip(query, clip_path):
                 continue
 
             print(f"Resolved Coverr clip ({kind}) for '{sq}': {url[:110]}")
-            if download_media_to_mp4(url, clip_path, kind=kind, min_bytes=40000):
-                USED_COVERR_KEYS.add(uid)
-                print(f"Coverr clip downloaded successfully for query='{sq}'")
-                return True
+            if not download_media_to_mp4(url, clip_path, kind=kind, min_bytes=40000):
+                continue
+            if not validate_downloaded_video(clip_path):
+                try:
+                    os.remove(clip_path)
+                except OSError:
+                    pass
+                continue
 
-    # Last resort: Coverr main feed (still Coverr only)
-    hits = request_coverr(query=None, page_size=30)
-    random.shuffle(hits)
-    for hit in hits:
-        if not isinstance(hit, dict):
-            continue
-        uid = hit.get("video_id") or hit.get("id") or hit.get("base_filename")
-        if not uid or uid in seen_ids:
-            continue
-        seen_ids.add(uid)
-        url, kind = resolve_coverr_hit(hit)
-        if not url:
-            continue
-        print(f"Resolved Coverr feed clip ({kind}): {url[:110]}")
-        if download_media_to_mp4(url, clip_path, kind=kind, min_bytes=40000):
             USED_COVERR_KEYS.add(uid)
-            print("Coverr main feed clip downloaded successfully")
-            return True
+            title = coverr_hit_description(hit)
+            print(f"Coverr clip accepted: query='{sq}' title='{title[:120]}'")
+            return {
+                "query": sq,
+                "video_id": str(uid),
+                "title": title[:300],
+                "url": url,
+                "kind": kind,
+            }
 
     raise RuntimeError(
-        f"Coverr se koi valid video clip download nahi ho paya (query='{query}'). "
-        "Logs mein probe/status check karo."
+        f"No relevant, playable Coverr clip found for caption='{caption}' "
+        f"visual_query='{query}'. Tried: {search_queries}. "
+        "No unrelated feed clip was used."
     )
 
 
@@ -817,7 +922,11 @@ def render_scene(idx, scene, work_dir):
     dur = max(audio_duration(audio_path), 2.0)
 
     clip_path = os.path.join(work_dir, f"clip_{idx}.mp4")
-    fetch_and_download_coverr_clip(scene.get("visual_query", "office"), clip_path)
+    scene["coverr_source"] = fetch_and_download_coverr_clip(
+        scene.get("visual_query", "office"),
+        clip_path,
+        scene.get("caption", "")
+    )
 
     out_scene = os.path.join(work_dir, f"scene_{idx}.mp4")
 
@@ -1047,6 +1156,8 @@ def main():
         print(f"Rendering scene {i + 1}/{len(data['scenes'])}...")
         sf = render_scene(i, scene, "work")
         scene_files.append(sf)
+        with open("work/meta.json", "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
 
     short_out = os.path.join("work", "short_output.mp4")
     concat_and_burn_subtitles(
