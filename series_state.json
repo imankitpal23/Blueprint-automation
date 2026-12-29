@@ -5,14 +5,14 @@
     "total_parts": 2,
     "current_part": 2,
     "plan": [
-      "Covering basic civil work, flooring, and partition walls.",
-      "Covering electrical, HVAC, furniture, and final budget checklist."
+      "Covering basic civil work flooring and ceiling costs",
+      "Explaining electrical HVAC and final furniture budget"
     ],
     "parts": [
       {
         "part": 1,
-        "title": "OFFICE FITOUT COSTS PART 1 CIVIL WORK",
-        "summary": "This part explains the core civil work and flooring expenses in an office fitout.",
+        "title": "OFFICE FITOUT COSTS PART 1",
+        "summary": "This part explains the structural civil work flooring and ceiling expenses for a commercial office fitout.",
         "file": "series_files/part_01.mp4",
         "video_id": null
       }
